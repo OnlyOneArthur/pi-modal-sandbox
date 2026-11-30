@@ -39,6 +39,7 @@ export interface ModalConfig {
 }
 
 export interface ModalConfigOverrides {
+	sandboxTimeoutSec?: number;
 	cpu?: number;
 	memoryMb?: number;
 	gpu?: string | null;
@@ -132,6 +133,7 @@ export interface BridgeStateEvent {
 }
 
 export interface BridgeReconfigureParams {
+	sandboxTimeoutSec?: number;
 	cpu?: number;
 	memoryMb?: number;
 	gpu?: string | null;

@@ -132,6 +132,18 @@ describe("config loading and precedence", () => {
 		});
 	});
 
+	it("requires personal approval for each project host routing rule", () => {
+		withTempDirs(({ agentDir, projectDir }) => {
+			fs.writeFileSync(path.join(projectDir, '.pi/modal.json'), JSON.stringify({localCommandPrefixes:['deploy'], localCommandRegexes:['.*']}));
+			const env = { PI_CODING_AGENT_DIR: agentDir };
+			assert.ok(!loadModalConfig(projectDir, env).config.localCommandPrefixes.includes('deploy'));
+			fs.writeFileSync(path.join(agentDir, 'modal-backend.json'), JSON.stringify({localCommandPrefixes:['deploy']}));
+			const cfg = loadModalConfig(projectDir, env).config;
+			assert.deepEqual(cfg.localCommandPrefixes, ['deploy']);
+			assert.deepEqual(cfg.localCommandRegexes, []);
+		});
+	});
+
 	it("allows syncDotEnv and allowHomeDirSync from personal global config only", () => {
 		withTempDirs(({ agentDir, projectDir }) => {
 			fs.writeFileSync(

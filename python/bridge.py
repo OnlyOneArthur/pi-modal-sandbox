@@ -45,6 +45,7 @@ from pi_modal_core import (
     snapshot_host_manifest,
     to_bytes,
 )
+from review import save_bundle
 
 # ---------- Remote container helper scripts ----------
 
@@ -92,6 +93,7 @@ ws = payload["workspace_dir"]
 git_dir = payload["git_dir"]
 tar_b64 = payload.get("tar_b64") or ""
 deleted = payload.get("deleted") or []
+changed = []
 
 os.makedirs(ws, exist_ok=True)
 for rel in deleted:
@@ -105,18 +107,24 @@ for rel in deleted:
 if tar_b64:
     raw = base64.b64decode(tar_b64)
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
+        changed = [m.name for m in tar.getmembers() if m.isfile() or m.issym()]
         tar.extractall(path=ws, filter="tar")
 
 env = os.environ.copy()
 env["GIT_DIR"] = git_dir
 env["GIT_WORK_TREE"] = ws
-subprocess.run(["git", "add", "-A"], env=env, check=True)
+# Discard any staged but unacknowledged pull; never stage unrelated guest paths.
+subprocess.run(["git", "read-tree", "HEAD"], env=env, check=True)
+for paths, flags in [(deleted, ["--force-remove"]), (changed, ["--add"])]:
+    if paths:
+        subprocess.run(["git", "update-index", *flags, "-z", "--stdin"], env=env, cwd=ws,
+                       input=b"".join(os.fsencode(p) + b"\0" for p in paths), check=True)
 subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "host-push"], env=env, check=True)
 print("OK")
 """
 
 REMOTE_PULL_DELTA_PY = r"""
-import base64, io, json, os, subprocess, sys, tarfile
+import base64, io, json, os, subprocess, sys, tarfile, tempfile
 
 payload = json.loads(sys.stdin.read())
 ws = payload["workspace_dir"]
@@ -147,25 +155,37 @@ while i + 1 < len(tokens):
     else:
         changed.append(rel)
 
+if payload.get("preview"):
+    print(json.dumps({"changed": len(changed), "deleted": deleted}))
+    sys.exit(0)
 if not changed and not deleted:
     sys.stdout.write(json.dumps({"tar_b64": "", "deleted": [], "changed": 0}))
     sys.exit(0)
 
 tar_b64 = ""
-packed = 0
+base = subprocess.check_output(["git", "rev-parse", "HEAD"], env=env, text=True).strip()
+tree = subprocess.check_output(["git", "write-tree"], env=env, text=True).strip()
+snapshot = subprocess.check_output(["git", "commit-tree", tree, "-p", base, "-m", "host-pull"],
+                                   env=env, text=True).strip()
 if changed:
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for rel in changed:
-            full = os.path.join(ws, rel)
-            if os.path.lexists(full) and not (os.path.isdir(full) and not os.path.islink(full)):
-                tar.add(full, arcname=rel, recursive=False)
-                packed += 1
-    if packed > 0:
-        tar_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    with tempfile.TemporaryDirectory() as staging:
+        subprocess.run(["git", "checkout-index", "--prefix=" + staging + "/", "-z", "--stdin"],
+                       cwd=ws, env=env, check=True,
+                       input=b"".join(os.fsencode(p) + b"\0" for p in changed))
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for rel in changed:
+                tar.add(os.path.join(staging, rel), arcname=rel, recursive=False)
+    tar_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+sys.stdout.write(json.dumps({"tar_b64": tar_b64, "deleted": deleted, "changed": len(changed),
+                             "ack": {"base": base, "snapshot": snapshot}}))
+"""
 
-subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "host-pull"], env=env, check=True)
-sys.stdout.write(json.dumps({"tar_b64": tar_b64, "deleted": deleted, "changed": packed}))
+REMOTE_ACK_PULL_PY = r"""
+import json, os, subprocess, sys
+payload = json.load(sys.stdin)
+env = dict(os.environ, GIT_DIR=payload["git_dir"], GIT_WORK_TREE=payload["workspace_dir"])
+subprocess.run(["git", "update-ref", "HEAD", payload["snapshot"], payload["base"]], env=env, check=True)
 """
 
 REMOTE_EXEC_PY = r"""
@@ -1123,15 +1143,17 @@ class ModalBridge:
             elif key == "volumes":
                 validated["volumes"] = normalize_volume_map(val)
             elif key == "image":
-                validated["image"] = ImageSpec.from_dict(
-                    val, pi_version=self.pi_version
-                ).to_dict()
+                validated["image"] = ImageSpec.from_dict(val, pi_version=self.pi_version).to_dict()
         return validated
 
     def _idle_monitor_loop(self) -> None:
         while not self._shutdown.is_set():
             idle_sec = float(self.config.get("idleTimeoutSec") or 600)
-            poll_interval = 0.25 if idle_sec <= 5 else (0.5 if idle_sec <= 10 else (2.0 if idle_sec <= 30 else 10.0))
+            poll_interval = (
+                0.25
+                if idle_sec <= 5
+                else (0.5 if idle_sec <= 10 else (2.0 if idle_sec <= 30 else 10.0))
+            )
             self._idle_wakeup.wait(poll_interval)
             self._idle_wakeup.clear()
             if self._shutdown.is_set():
@@ -1192,7 +1214,9 @@ class ModalBridge:
         self._emit_state()
         return self._status_dict_locked()
 
-    def _ensure_running_and_acquire(self, require_safe_sync: bool) -> tuple[BaseBackend, str | None]:
+    def _ensure_running_and_acquire(
+        self, require_safe_sync: bool
+    ) -> tuple[BaseBackend, str | None]:
         warning: str | None = None
         with self.lifecycle_lock:
             allow_home = bool(self.config.get("allowHomeDirSync", False))
@@ -1366,6 +1390,20 @@ class ModalBridge:
                     self.host_manifest[rel] = (st.st_mtime_ns, st.st_size)
                 except OSError:
                     self.host_manifest.pop(rel, None)
+            ack = {
+                **data["ack"],
+                "workspace_dir": backend.workspace_dir,
+                "git_dir": f"{backend.tmp_dir}/pi-sync-git",
+            }
+            rc, _, err = backend.run_exec(
+                ["python3", "-c", REMOTE_ACK_PULL_PY],
+                stdin_bytes=json.dumps(ack).encode(),
+                timeout=180,
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"Failed to acknowledge remote delta: {err.decode(errors='replace').strip()}"
+                )
             return len(changed_list), len(deleted_list)
 
     # ---------- RPC handlers ----------
@@ -1597,6 +1635,55 @@ class ModalBridge:
         finally:
             self._release_op()
 
+    def handle_review(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.state == "cold":
+            return {"changes": 0}
+        backend, _ = self._ensure_running_and_acquire(require_safe_sync=True)
+        try:
+            with self.sync_lock:
+                git_dir = f"{backend.tmp_dir}/pi-sync-git"
+                preview = not params.get("save")
+                payload = {
+                    "workspace_dir": backend.workspace_dir,
+                    "git_dir": git_dir,
+                    "preview": preview,
+                }
+                rc, out, err = backend.run_exec(
+                    ["python3", "-c", REMOTE_PULL_DELTA_PY],
+                    stdin_bytes=json.dumps(payload).encode(),
+                    timeout=180,
+                )
+                if rc:
+                    raise RuntimeError(err.decode(errors="replace"))
+                data = json.loads(out)
+                count = data["changed"] + len(data["deleted"])
+                result: dict[str, Any] = {"changes": count}
+                if count and not preview:
+                    rc, baseline, err = backend.run_exec(
+                        [
+                            "git",
+                            f"--git-dir={git_dir}",
+                            "archive",
+                            "--format=tar.gz",
+                            data["ack"]["base"],
+                        ],
+                        timeout=180,
+                    )
+                    if rc:
+                        raise RuntimeError(err.decode(errors="replace"))
+                    bundle = save_bundle(
+                        self.agent_dir,
+                        self.cwd,
+                        baseline,
+                        base64.b64decode(data["tar_b64"]),
+                        data["deleted"],
+                        bool(self.config.get("syncDotEnv")),
+                    )
+                    result["bundle"] = str(bundle)
+                return result
+        finally:
+            self._release_op()
+
     def handle_sync_pull(self, _params: dict[str, Any]) -> dict[str, Any]:
         backend, warning = self._ensure_running_and_acquire(require_safe_sync=True)
         try:
@@ -1684,6 +1771,8 @@ class ModalBridge:
                 res = self.handle_cancel(params)
             elif op == "sync_push":
                 res = self.handle_sync_push(params)
+            elif op == "review":
+                res = self.handle_review(params)
             elif op == "sync_pull":
                 res = self.handle_sync_pull(params)
             elif op == "fs_op":

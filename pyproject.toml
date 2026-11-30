@@ -16,6 +16,9 @@ dev = [
 [tool.uv]
 package = false
 
+[tool.pyright]
+extraPaths = ["python"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
 python_files = ["test_*.py"]

@@ -20,7 +20,6 @@ from pi_modal_core import (
     STDIN_CHUNK_BYTES,
     VERSION,
     ImageSpec,
-    apply_sync_back,
     build_modal_image,
     build_workspace_tar_gz,
     detect_pi_version,
@@ -36,6 +35,7 @@ from pi_modal_core import (
     run_doctor_checks,
     to_bytes,
 )
+from review import apply_bundle, save_bundle
 
 
 def log(msg: str) -> None:
@@ -177,14 +177,18 @@ class LocalExecRunner:
     """Isolated local subprocess backend for offline E2E verification."""
 
     def __init__(self, runtime_cfg: dict[str, Any]) -> None:
-        self._root = Path(tempfile.mkdtemp(prefix="pi-modal-local-"))
+        self._tempdir = tempfile.TemporaryDirectory(prefix="pi-modal-local-")
+        self._root = Path(self._tempdir.name)
         self.workspace_dir = str(self._root / "workspace")
         self.tmp_dir = str(self._root / "tmp")
         self.home_dir = str(self._root / "home")
         self.runtime_cfg = runtime_cfg
-        os.makedirs(self.workspace_dir, exist_ok=True)
-        os.makedirs(self.tmp_dir, exist_ok=True)
-        os.makedirs(self.home_dir, exist_ok=True)
+        try:
+            for directory in (self.workspace_dir, self.tmp_dir, self.home_dir):
+                Path(directory).mkdir()
+        except OSError:
+            self._tempdir.cleanup()
+            raise
         self._closed = False
 
     def run_exec(
@@ -215,14 +219,20 @@ class LocalExecRunner:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            shutil.rmtree(self._root, ignore_errors=True)
+            self._tempdir.cleanup()
 
 
 def upload_bytes(runner: Any, remote_path: str, data: bytes, mode: str | None = None) -> None:
     b64 = base64.b64encode(data)
     chmod_cmd = f' && chmod {mode} "$1"' if mode else ""
     rc, _, err = runner.run_exec(
-        ["sh", "-c", f'mkdir -p "$(dirname "$1")" && base64 -d > "$1"{chmod_cmd}', "_", remote_path],
+        [
+            "sh",
+            "-c",
+            f'mkdir -p "$(dirname "$1")" && base64 -d > "$1"{chmod_cmd}',
+            "_",
+            remote_path,
+        ],
         stdin_bytes=b64,
     )
     if rc != 0:
@@ -336,9 +346,7 @@ def run_worker() -> int:
 
         # Unpack workspace and record pre-run baseline commit in an out-of-tree git dir.
         unpack_part = (
-            f"tar -xzf {shlex.quote(f'{tmp_dir}/workspace.tar.gz')} && "
-            if workspace_tar
-            else ""
+            f"tar -xzf {shlex.quote(f'{tmp_dir}/workspace.tar.gz')} && " if workspace_tar else ""
         )
         prep_script = (
             f"chmod 700 {shlex.quote(pi_agent_remote)} && "
@@ -391,9 +399,9 @@ def run_worker() -> int:
             export_script = (
                 f"cd {shlex.quote(ws_dir)} && "
                 f"{git_env} git add -A && "
-                f"{git_env} git diff --cached --name-only --diff-filter=ACMRTUXB -z HEAD > {shlex.quote(f'{tmp_dir}/changed.bin')} && "
-                f"{git_env} git diff --cached --name-only --diff-filter=D -z HEAD > {shlex.quote(f'{tmp_dir}/deleted.bin')} && "
-                f'if [ -s {shlex.quote(f"{tmp_dir}/changed.bin")} ]; then '
+                f"{git_env} git diff --no-renames --cached --name-only --diff-filter=ACMRTUXB -z HEAD > {shlex.quote(f'{tmp_dir}/changed.bin')} && "
+                f"{git_env} git diff --no-renames --cached --name-only --diff-filter=D -z HEAD > {shlex.quote(f'{tmp_dir}/deleted.bin')} && "
+                f"if [ -s {shlex.quote(f'{tmp_dir}/changed.bin')} ]; then "
                 f"tar --null -T {shlex.quote(f'{tmp_dir}/changed.bin')} -czf {shlex.quote(f'{tmp_dir}/changes.tar.gz')}; "
                 "fi"
             )
@@ -404,12 +412,14 @@ def run_worker() -> int:
                 )
             changes_tar = download_bytes(runner, f"{tmp_dir}/changes.tar.gz")
             deleted_nul = download_bytes(runner, f"{tmp_dir}/deleted.bin")
-            changed_list, deleted_list = apply_sync_back(
-                cwd, changes_tar, deleted_nul, sync_dot_env=sync_dot_env
-            )
-            log(
-                f"synced {len(changed_list)} changed/added, {len(deleted_list)} deleted files back to {cwd}"
-            )
+            if changes_tar or deleted_nul:
+                bundle = save_bundle(
+                    agent_dir, cwd, workspace_tar, changes_tar, deleted_nul, sync_dot_env
+                )
+                log(f"review bundle: {bundle}")
+                if os.environ.get("PI_MODAL_SYNC") != "review":
+                    apply_bundle(cwd, bundle)
+                    shutil.rmtree(bundle)
 
         if pi_out:
             sys.stdout.buffer.write(pi_out)
@@ -441,15 +451,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="With --doctor, exit 0 when Modal SDK is installed even without Modal auth.",
     )
+    parser.add_argument(
+        "--apply", metavar="REVIEW_ID", help="Apply a saved review in its original workspace."
+    )
     args = parser.parse_args(argv)
 
     if args.version:
         print(f"pi-modal-worker {VERSION}")
         return 0
-    if args.doctor:
-        return run_doctor(as_json=args.as_json, allow_unauthed=args.allow_unauthed)
 
     try:
+        if args.apply:
+            if not args.apply.replace("_", "").isalnum():
+                raise ValueError("Invalid review ID")
+            apply_bundle(Path.cwd(), resolve_pi_agent_dir() / "modal-reviews" / args.apply)
+            return 0
+        if args.doctor:
+            return run_doctor(as_json=args.as_json, allow_unauthed=args.allow_unauthed)
         return run_worker()
     except Exception as exc:  # noqa: BLE001 — top-level CLI error boundary
         log(f"error: {exc}")

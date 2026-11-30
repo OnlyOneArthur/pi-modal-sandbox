@@ -139,11 +139,19 @@ Override routing for any single `bash` or `!` command with a leading directive:
 
 `#local` and `#modal` work identically. Leading `KEY=val` assignments are stripped before matching `localCommandPrefixes` and `localCommandRegexes`.
 
+## Review and recovery
+
+Set `PI_MODAL_SYNC=review` to collect worker edits without touching host files. Workers print the bundle path under `<agentDir>/modal-reviews/`. Inspect `review.json` for deletions and baseline hashes; inspect changed file contents with `tar -xOzf changes.tar.gz -- <path>`. From the original workspace, run `pi-modal-worker --apply <bundle-directory-name>`. If a touched file no longer matches its baseline, application stops before writing. Remove reviewed bundles manually when no longer needed.
+
+Interactive `/modal off` shows the pending file count and offers save, pull, or discard. Headless off, ordinary stop, and orderly session shutdown save pending changes for later review. A hibernated sandbox may resume for recovery. Forced process termination cannot guarantee recovery.
+
+Host routing rules belong in your personal `modal-backend.json`; project rules are ignored. GPU changes show estimated compute cost. Optional minutes set the session’s per-sandbox lifetime, not a cumulative spending limit; a resumed or replacement sandbox gets a new timeout.
+
 ## `/modal` commands
 
 | Command | Action |
 | --- | --- |
-| `/modal off [pull\|discard]` | Return to local mode (`pull` fetches guest diffs first; `discard` drops them) |
+| `/modal off [save\|pull\|discard]` | Return to local mode (`pull` fetches guest diffs first; `discard` drops them) |
 | `/modal bash` | Switch to hybrid mode (file tools local, shell commands in Modal) |
 | `/modal full` | Switch to full remote mode (all 7 built-in tools in Modal `/workspace`) |
 | `/modal status` | Show mode, container state, specs, tunnels, volumes, uptime, and estimated cost |
@@ -151,7 +159,7 @@ Override routing for any single `bash` or `!` command with a leading directive:
 | `/modal doctor` | Run Python, Modal SDK, Modal auth, cloud provider, trust-boundary, and subagent diagnostics |
 | `/modal rules` | Display active `localCommandPrefixes` and `localCommandRegexes` |
 | `/modal scale <cpu> [memoryMb]` | Resize CPU and RAM (hot-swaps via filesystem snapshot if running) |
-| `/modal gpu <type\|off>` | Attach or detach a GPU (`T4`, `L4`, `A10G`, `L40S`, `A100-40GB`, `A100-80GB`, `H100`, `H200`, `B200`, `H100:2`, or `off`) |
+| `/modal gpu <type\|off> [minutes]` | Attach or detach a GPU (`T4`, `L4`, `A10G`, `L40S`, `A100-40GB`, `A100-80GB`, `H100`, `H200`, `B200`, `H100:2`, or `off`) |
 | `/modal tunnel [list\|add <port>\|rm <port>]` | Manage encrypted HTTPS port tunnels (`https://*.modal.host`); hot-swaps if running |
 | `/modal volume [list\|add <name>:<mountPath>\|rm <mountPath>]` | Manage persistent Modal Volumes; `/` and `/workspace` are rejected |
 | `/modal push` | Push host workspace deltas to `/workspace` |
@@ -192,8 +200,7 @@ Example `<project>/.pi/modal.json` with JSON Schema validation ([`schema/modal.s
     "env": {
       "PIP_CACHE_DIR": "/cache/pip"
     }
-  },
-  "localCommandRegexes": ["^terraform\\s+apply"]
+  }
 }
 ```
 

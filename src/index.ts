@@ -16,6 +16,8 @@ import { runModalDoctor } from "./doctor.ts";
 import { resolveBashRouting } from "./routing.ts";
 import { registerModalSubagentIfSafe } from "./subagent.ts";
 import {
+	computeRatePerSec,
+	MODAL_GPU_RATES_PER_SEC,
 	formatComputeSpec,
 	formatCostUsd,
 	formatDuration,
@@ -357,6 +359,10 @@ export default function modalBackendExtension(pi: ExtensionAPI): void {
 		}
 		hostTools.restore(pi);
 		disposeSubagent();
+		if (bridge.isRunning()) {
+			const { bundle } = await bridge.review(true);
+			if (bundle) console.error("Modal recovery bundle:", bundle);
+		}
 		await bridge.stopAndClose(false);
 		telemetry.update({ mode: "off", state: "cold", activity: null, tunnels: {} });
 	});
@@ -384,7 +390,7 @@ export default function modalBackendExtension(pi: ExtensionAPI): void {
 			const argPrefix = (hasTrailingSpace ? "" : (tokens[tokens.length - 1] ?? "")).toLowerCase();
 
 			if (sub === "off" && tokens.length <= 2) {
-				return ["pull", "discard"]
+				return ["save", "pull", "discard"]
 					.filter((v) => v.startsWith(argPrefix))
 					.map((v) => ({ value: `off ${v}`, label: v }));
 			}
@@ -432,37 +438,20 @@ export default function modalBackendExtension(pi: ExtensionAPI): void {
 			};
 
 			if (sub === "off") {
-				const snap = telemetry.getSnapshot();
-				const pullFlag = arg1?.toLowerCase();
-				const isContainerActive = snap.state === "running" || snap.state === "hibernated";
-
-				if (isContainerActive && (mode === "full" || pullFlag === "pull" || pullFlag === "--pull")) {
-					let shouldPull = false;
-					if (pullFlag === "pull" || pullFlag === "--pull") {
-						shouldPull = true;
-					} else if (pullFlag === "discard" || pullFlag === "--discard") {
-						shouldPull = false;
-					} else if (ctx.hasUI) {
-						try {
-							shouldPull = await ctx.ui.confirm(
-								"Modal full mode",
-								"Pull changes from Modal /workspace to local disk before turning off?",
-							);
-						} catch {
-							shouldPull = false;
+				if (bridge.isRunning()) {
+					try {
+						const { changes } = await bridge.review();
+						if (changes) {
+							const choice = arg1?.replace(/^--/, "") ?? (ctx.hasUI
+								? await ctx.ui.select(`${changes} pending workspace changes`, ["save", "pull", "discard"])
+								: "save");
+							if (choice === "pull") await bridge.syncPull();
+							else if (choice === "save") safeNotify(ctx, "Review: " + (await bridge.review(true)).bundle);
+							else if (choice !== "discard") return;
 						}
-					}
-
-					if (shouldPull) {
-						try {
-							await ensureBridgeReady(localCwd);
-							const pullRes = await bridge.syncPull();
-							safeNotify(ctx, formatBridgeSyncMessage("Pull", pullRes as Record<string, unknown>));
-						} catch (err) {
-							const message = err instanceof Error ? err.message : String(err);
-							safeNotify(ctx, `Pull failed; staying in ${mode} mode: ${message}`, "error");
-							return;
-						}
+					} catch (err) {
+						safeNotify(ctx, "Sandbox kept running: " + String(err), "error");
+						return;
 					}
 				}
 
@@ -658,13 +647,23 @@ export default function modalBackendExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				const nextGpu = normalizeGpu(arg1);
-				sessionOverrides = { ...sessionOverrides, gpu: nextGpu };
-				reloadConfig(localCwd);
+				const minutes = arg2 === undefined ? undefined : Number(arg2);
+				if (minutes !== undefined && (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 1440)) {
+					safeNotify(ctx, "Duration must be 1–1440 whole minutes.", "error");
+					return;
+				}
+				const patch = { gpu: nextGpu, ...(minutes === undefined ? {} : { sandboxTimeoutSec: minutes * 60 }) };
+				const rate = computeRatePerSec({ ...loadedConfig.config, gpu: nextGpu });
+				const known = !nextGpu || Object.hasOwn(MODAL_GPU_RATES_PER_SEC, nextGpu.split(":")[0].toUpperCase());
+				const quote = known ? formatCostUsd(rate * 3600) + "/hour" + (minutes ? ", " + formatCostUsd(rate * minutes * 60) + " for " + minutes + " min" : "") : "GPU price unknown";
+				if (nextGpu && ctx.hasUI && !(await ctx.ui.confirm("Set GPU: " + nextGpu, quote))) return;
 
 				try {
-					const note = await applyReconfigureIfRunning({ gpu: nextGpu });
+					const note = await applyReconfigureIfRunning(patch);
+					sessionOverrides = { ...sessionOverrides, ...patch };
+					reloadConfig(localCwd);
 					refreshUi(ctx);
-					safeNotify(ctx, `Modal GPU set to ${nextGpu ?? "off"}. ${note}`);
+					safeNotify(ctx, `Modal GPU set to ${nextGpu ?? "off"}. ${quote}. ${note}`);
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);
 					safeNotify(ctx, `GPU update failed: ${message}`, "error");
@@ -903,6 +902,10 @@ export default function modalBackendExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				try {
+					if (!shouldPull && arg1?.replace(/^--/, "") !== "discard") {
+						const { bundle } = await bridge.review(true);
+						if (bundle) safeNotify(ctx, "Recovery bundle: " + bundle);
+					}
 					await bridge.stop(shouldPull);
 					telemetry.update({ state: "cold", activity: null, tunnels: {} });
 					syncTicker();

@@ -29,7 +29,7 @@ export const DEFAULT_LOCAL_COMMAND_PREFIXES: readonly string[] = [
 	"modal ",
 ];
 
-export const PROJECT_RESTRICTED_KEYS = ["allowHomeDirSync", "syncDotEnv"] as const;
+export const PROJECT_RESTRICTED_KEYS = ["allowHomeDirSync", "syncDotEnv", "localCommandPrefixes", "localCommandRegexes"] as const;
 
 export const DEFAULT_MODAL_CONFIG: Readonly<ModalConfig> = {
 	defaultMode: "off",
@@ -390,6 +390,7 @@ export function loadModalConfig(
 		if ("gpu" in sessionOverrides && sessionOverrides.gpu !== undefined) {
 			config.gpu = normalizeGpu(sessionOverrides.gpu);
 		}
+		if (sessionOverrides.sandboxTimeoutSec !== undefined) config.sandboxTimeoutSec = sessionOverrides.sandboxTimeoutSec;
 		if (sessionOverrides.ports !== undefined) {
 			config.ports = normalizePorts(sessionOverrides.ports);
 		}

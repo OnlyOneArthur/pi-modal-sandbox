@@ -389,6 +389,10 @@ export class ModalBridgeClient {
 		return this.call<BridgeSyncResult>("sync_push", {});
 	}
 
+	async review(save = false): Promise<{ changes: number; bundle?: string }> {
+		return this.call("review", { save });
+	}
+
 	async syncPull(): Promise<BridgeSyncResult> {
 		return this.call<BridgeSyncResult>("sync_pull", {});
 	}
