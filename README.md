@@ -1,8 +1,9 @@
-# pi-modal
+# pi-modal-sandbox
 
-[![CI](https://github.com/OnlyOneArthur/pi-modal/actions/workflows/ci.yml/badge.svg)](https://github.com/OnlyOneArthur/pi-modal/actions/workflows/ci.yml)
+[![CI](https://github.com/OnlyOneArthur/pi-modal-sandbox/actions/workflows/ci.yml/badge.svg)](https://github.com/OnlyOneArthur/pi-modal-sandbox/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/pi-modal-sandbox)](https://www.npmjs.com/package/pi-modal-sandbox)
 
-`pi-modal` is a Pi coding agent package that offloads shell commands, full remote tool sessions, GPU workloads, HTTPS dev-server previews, and parallel autonomous subagents to on-demand [Modal](https://modal.com) serverless sandboxes. It runs on Linux and macOS with zero idle compute cost via automatic filesystem snapshot hibernation.
+`pi-modal-sandbox` is a Pi coding agent package that offloads shell commands, full remote tool sessions, GPU workloads, HTTPS dev-server previews, and parallel autonomous subagents to on-demand [Modal](https://modal.com) serverless sandboxes. It runs on Linux and macOS with zero idle compute cost via automatic filesystem snapshot hibernation.
 
 > Status: `v0.1.0`. Offline test suites run deterministically without Modal credentials; live sandbox execution requires a Modal account (`modal setup`).
 
@@ -12,7 +13,7 @@
 flowchart LR
   subgraph Host["User Workstation (Linux / macOS)"]
     PI["Pi Session + Local Extensions"]
-    EXT["src/index.ts (pi-modal)"]
+    EXT["src/index.ts (pi-modal-sandbox)"]
     TEL["src/telemetry.ts (TUI Widget + Cost)"]
     CFG["~/.pi/agent/modal-backend.json + .pi/modal.json"]
     SUB["pi-subagents (modal-worker)"]
@@ -53,16 +54,16 @@ flowchart LR
 
 ## Threat model and non-goals
 
-`pi-modal` isolates remote command execution inside Modal's gVisor sandboxes and separates local host credentials from cloud execution:
+`pi-modal-sandbox` isolates remote command execution inside Modal's gVisor sandboxes and separates local host credentials from cloud execution:
 
 - **No direct host mount**: workspace files move via filtered delta tarballs; the host filesystem is never directly mounted into the container.
 - **Project config trust boundary**: `<project>/.pi/modal.json` can configure compute resources, image packages, ports, volumes, routing rules, and `workerModel`, **not** `syncDotEnv` or `allowHomeDirSync`. Those two flags are stripped from project configs (and surfaced as a warning in `/modal doctor`) and honored only in user-global `~/.pi/agent/modal-backend.json`, preventing an untrusted repository from silently enabling `.env` or `$HOME` exfiltration.
 - **Sync and pull guards**: blocks `$HOME` and `/` as workspace roots by default; excludes `.env`, `.env.*` (allowing `.example`/`.sample`/`.test`/`.template`), `.dev.vars`, `.npmrc`, `.pypirc`, `.netrc`, SSH keys, and `*.pem`; rejects `..`, absolute paths, and symlink escapes on pull-back.
 - **Local-only credentialed commands**: `git push`, `git pull`, `git fetch`, `git remote`, `gh`, `ssh`, `scp`, `rsync`, `sudo`, `systemctl`, `journalctl`, `docker`, `podman`, `xdg-open`, `agent-browser`, and `modal` route locally by default so host SSH keys and tokens do not need to enter the cloud container.
 
-What `pi-modal` does **not** protect against:
+What `pi-modal-sandbox` does **not** protect against:
 
-- **Host execution of synced-back artifacts**: `pi-modal` does not statically scan files pulled back from `/workspace`. If untrusted code in the sandbox modifies a build script, git hook, or source file and you execute it locally afterward, it runs with your host user's privileges.
+- **Host execution of synced-back artifacts**: `pi-modal-sandbox` does not statically scan files pulled back from `/workspace`. If untrusted code in the sandbox modifies a build script, git hook, or source file and you execute it locally afterward, it runs with your host user's privileges.
 - **Secrets explicitly placed in scope**: commands inside the sandbox can read files synced into `/workspace`, data stored in attached Modal Volumes, static `image.env` values, and any LLM API key injected into a `modal-worker` container.
 - **Locally routed commands**: commands prefixed with `@local` or matched by `localCommandPrefixes`/`localCommandRegexes` run directly on your host with no sandbox boundary.
 - **In-memory process persistence**: hibernation and snapshot hot-swaps preserve filesystem state, not running process memory; background processes (such as dev servers) stop and must be restarted after a hot-swap or wake.
@@ -84,17 +85,23 @@ uv tool install modal
 modal setup
 ```
 
-2. Install `pi-modal` in Pi:
+2. Install `pi-modal-sandbox` in Pi:
 
 ```bash
-pi install git:github.com/OnlyOneArthur/pi-modal
+pi install npm:pi-modal-sandbox
 ```
 
-To try `pi-modal` from a local clone without changing your global Pi installation:
+Or install directly from GitHub:
 
 ```bash
-git clone https://github.com/OnlyOneArthur/pi-modal.git
-cd pi-modal
+pi install git:github.com/OnlyOneArthur/pi-modal-sandbox
+```
+
+To try `pi-modal-sandbox` from a local clone without changing your global Pi installation:
+
+```bash
+git clone https://github.com/OnlyOneArthur/pi-modal-sandbox.git
+cd pi-modal-sandbox
 pi --no-extensions -e .
 ```
 
@@ -190,11 +197,11 @@ Example `<project>/.pi/modal.json` with JSON Schema validation ([`schema/modal.s
 }
 ```
 
-Outside this repository, point `"$schema"` to `https://raw.githubusercontent.com/OnlyOneArthur/pi-modal/main/schema/modal.schema.json` for VS Code, Zed, or Neovim autocomplete.
+Outside this repository, point `"$schema"` to `https://raw.githubusercontent.com/OnlyOneArthur/pi-modal-sandbox/main/schema/modal.schema.json` for VS Code, Zed, or Neovim autocomplete.
 
 ## Parallel cloud subagents (`modal-worker`)
 
-When `pi-subagents` is installed, `pi-modal` registers a `modal-worker` runtime agent (`pi-subagents:runtime-agent-register:v1`) backed by `bin/pi-modal-worker`:
+When `pi-subagents` is installed, `pi-modal-sandbox` registers a `modal-worker` runtime agent (`pi-subagents:runtime-agent-register:v1`) backed by `bin/pi-modal-worker`:
 
 - **Collision guard**: if `~/.pi/agent/agents/modal-worker.md` or `<project>/.pi/agents/modal-worker.md` already exists, runtime registration is skipped automatically so custom user definitions win without duplicate-agent warnings.
 - **Project inheritance**: each worker loads `<project>/.pi/modal.json` (`cpu`, `memoryMb`, `gpu`, `image`, `volumes`, `workerModel`) and runs inside an isolated Modal container.
@@ -206,7 +213,7 @@ When `pi-subagents` is installed, `pi-modal` registers a `modal-worker` runtime 
 
 ## Telemetry and cost estimation
 
-When mode is `bash` or `full` and the widget is enabled (`/modal widget on`), `pi-modal` renders a compact footer status and a 2-line TUI widget showing mode, container state, CPU/RAM/GPU allocation, active operation, live tunnel URLs, active uptime, and approximate session spend (`~$0.0000`).
+When mode is `bash` or `full` and the widget is enabled (`/modal widget on`), `pi-modal-sandbox` renders a compact footer status and a 2-line TUI widget showing mode, container state, CPU/RAM/GPU allocation, active operation, live tunnel URLs, active uptime, and approximate session spend (`~$0.0000`).
 
 Cost estimation accumulates only while `state === "running"` (paused when `cold` or `hibernated`) and segments rates across mid-session `/modal scale` and `/modal gpu` hot-swaps using published Modal per-second CPU, memory, and GPU rates. Figures are estimates, not authoritative billing invoices.
 

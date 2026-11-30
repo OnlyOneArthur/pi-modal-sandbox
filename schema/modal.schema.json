@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/OnlyOneArthur/pi-modal/main/schema/modal.schema.json",
-  "title": "pi-modal Configuration",
+  "$id": "https://raw.githubusercontent.com/OnlyOneArthur/pi-modal-sandbox/main/schema/modal.schema.json",
+  "title": "pi-modal-sandbox Configuration",
   "description": "Configuration schema for global ~/.pi/agent/modal-backend.json and project-scoped <project>/.pi/modal.json. Security-sensitive flags (syncDotEnv, allowHomeDirSync) are honored only in the global config and stripped from project configs.",
   "type": "object",
   "additionalProperties": false,

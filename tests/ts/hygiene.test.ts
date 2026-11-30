@@ -12,6 +12,7 @@ const SCAN_ROOT_FILES = [
 	"package.json",
 	"tsconfig.json",
 	"pyproject.toml",
+	".npmignore",
 	"README.md",
 	"CHANGELOG.md",
 	"LICENSE",
@@ -97,7 +98,7 @@ describe("repository hygiene and packaging invariants", () => {
 			bin?: Record<string, string>;
 		};
 
-		assert.equal(pkg.name, "pi-modal");
+		assert.equal(pkg.name, "pi-modal-sandbox");
 		assert.equal(pkg.type, "module");
 		assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.includes("pi-package"));
 
@@ -151,5 +152,32 @@ describe("repository hygiene and packaging invariants", () => {
 		for (const rel of mustAllow) {
 			assert.equal(isGitIgnored(rel), false, `Expected .gitignore to allow "${rel}"`);
 		}
+	});
+
+	it("packs a clean npm tarball with zero __pycache__, .pyc, tests, or secrets", () => {
+		const raw = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+			cwd: REPO_ROOT,
+			encoding: "utf-8",
+		});
+		const parsed = JSON.parse(raw) as Array<{ files?: Array<{ path: string }> }>;
+		const files = (parsed[0]?.files ?? []).map((entry) => entry.path);
+		assert.ok(files.length > 0, "Expected npm pack --dry-run to list files");
+
+		const mustInclude = [
+			"src/index.ts",
+			"python/pi_modal_core.py",
+			"bin/pi-modal-bridge",
+			"bin/pi-modal-worker",
+			"schema/modal.schema.json",
+			"skills/modal/SKILL.md",
+		];
+		for (const required of mustInclude) {
+			assert.ok(files.includes(required), `Expected npm tarball to include "${required}"`);
+		}
+
+		const forbidden = files.filter((p) =>
+			/__pycache__|\.py[cod]$|^tests\/|^\.github\/|^\.env|PLAN|HANDOFF/i.test(p),
+		);
+		assert.deepEqual(forbidden, []);
 	});
 });

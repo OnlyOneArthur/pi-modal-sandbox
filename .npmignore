@@ -1,0 +1,15 @@
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.venv/
+tests/
+.github/
+.env
+.env.*
+*.tgz
+PLAN*.md
+HANDOFF*.md
+implementation_plan.md
+walkthrough.md

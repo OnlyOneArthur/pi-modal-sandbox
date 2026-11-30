@@ -1,4 +1,4 @@
-"""Shared Python package for pi-modal."""
+"""Shared Python package for pi-modal-sandbox."""
 
 from __future__ import annotations
 

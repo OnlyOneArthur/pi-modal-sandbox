@@ -1,5 +1,5 @@
 [project]
-name = "pi-modal"
+name = "pi-modal-sandbox"
 version = "0.1.0"
 description = "On-demand Modal serverless cloud backend, HTTPS port tunnels, persistent volumes, and parallel cloud subagents for Pi coding agent"
 requires-python = ">=3.11"
