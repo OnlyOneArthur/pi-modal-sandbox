@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `pi-modal` are documented in this file.
+All notable changes to `pi-modal-sandbox` are documented in this file.
 
 ## [0.1.0] - 2026-11-30
 

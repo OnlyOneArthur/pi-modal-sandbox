@@ -3,9 +3,9 @@ name: modal
 description: Offload heavy builds, test suites, GPU workloads, HTTPS dev previews, and parallel autonomous subagents to on-demand Modal cloud sandboxes via /modal commands, @local/@modal routing, .pi/modal.json, and modal-worker.
 ---
 
-# pi-modal
+# pi-modal-sandbox
 
-Use `pi-modal` to run compute-heavy commands, GPU jobs, exposed dev servers, or parallel isolated tasks on Modal serverless sandboxes without giving up local Pi extensions.
+Use `pi-modal-sandbox` to run compute-heavy commands, GPU jobs, exposed dev servers, or parallel isolated tasks on Modal serverless sandboxes without giving up local Pi extensions.
 
 ## Choosing a mode
 
@@ -46,7 +46,7 @@ Define reproducible per-repo sandbox specs, custom container layers, ports, volu
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/OnlyOneArthur/pi-modal/main/schema/modal.schema.json",
+  "$schema": "https://raw.githubusercontent.com/OnlyOneArthur/pi-modal-sandbox/main/schema/modal.schema.json",
   "cpu": 8,
   "memoryMb": 16384,
   "gpu": null,

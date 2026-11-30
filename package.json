@@ -1,17 +1,20 @@
 {
-  "name": "pi-modal",
+  "name": "pi-modal-sandbox",
   "version": "0.1.0",
   "type": "module",
   "description": "On-demand Modal serverless cloud backend, HTTPS port tunnels, persistent volumes, and parallel cloud subagents for Pi coding agent",
   "author": "Arthur",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OnlyOneArthur/pi-modal.git"
+    "url": "git+https://github.com/OnlyOneArthur/pi-modal-sandbox.git"
   },
-  "homepage": "https://github.com/OnlyOneArthur/pi-modal#readme",
+  "homepage": "https://github.com/OnlyOneArthur/pi-modal-sandbox#readme",
   "bugs": {
-    "url": "https://github.com/OnlyOneArthur/pi-modal/issues"
+    "url": "https://github.com/OnlyOneArthur/pi-modal-sandbox/issues"
   },
   "keywords": [
     "pi-package",
@@ -21,7 +24,8 @@
     "sandbox",
     "cloud",
     "gpu",
-    "subagents"
+    "subagents",
+    "serverless"
   ],
   "engines": {
     "node": ">=22.19.0"
@@ -31,6 +35,10 @@
     "python",
     "schema",
     "skills",
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "!**/*.pyo",
+    "!**/*.pyd",
     "src",
     "CHANGELOG.md",
     "LICENSE",
