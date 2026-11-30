@@ -46,8 +46,8 @@
     "pyproject.toml"
   ],
   "bin": {
-    "pi-modal-bridge": "./bin/pi-modal-bridge",
-    "pi-modal-worker": "./bin/pi-modal-worker"
+    "pi-modal-bridge": "bin/pi-modal-bridge",
+    "pi-modal-worker": "bin/pi-modal-worker"
   },
   "pi": {
     "extensions": [
