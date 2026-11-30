@@ -108,8 +108,8 @@ describe("repository hygiene and packaging invariants", () => {
 
 		assert.ok(pkg.pi?.extensions?.includes("./src/index.ts"));
 		assert.ok(pkg.pi?.skills?.includes("./skills"));
-		assert.equal(pkg.bin?.["pi-modal-bridge"], "./bin/pi-modal-bridge");
-		assert.equal(pkg.bin?.["pi-modal-worker"], "./bin/pi-modal-worker");
+		assert.equal(pkg.bin?.["pi-modal-bridge"], "bin/pi-modal-bridge");
+		assert.equal(pkg.bin?.["pi-modal-worker"], "bin/pi-modal-worker");
 	});
 
 	it("validates schema/modal.schema.json parses as valid JSON Schema", () => {
