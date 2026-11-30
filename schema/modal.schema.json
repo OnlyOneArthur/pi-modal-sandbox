@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OnlyOneArthur/pi-modal/main/schema/modal.schema.json",
+  "title": "pi-modal Configuration",
+  "description": "Configuration schema for global ~/.pi/agent/modal-backend.json and project-scoped <project>/.pi/modal.json. Security-sensitive flags (syncDotEnv, allowHomeDirSync) are honored only in the global config and stripped from project configs.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI for editor validation and autocomplete."
+    },
+    "defaultMode": {
+      "type": "string",
+      "enum": ["off", "bash", "full"],
+      "default": "off",
+      "description": "Initial execution mode when a Pi session starts: 'off' (100% local), 'bash' (hybrid: bash and ! commands in Modal, file tools local), or 'full' (all built-in tools run in Modal /workspace)."
+    },
+    "cpu": {
+      "type": "number",
+      "minimum": 0.125,
+      "maximum": 64,
+      "default": 4,
+      "description": "CPU cores allocated to the Modal sandbox."
+    },
+    "memoryMb": {
+      "type": "integer",
+      "minimum": 128,
+      "maximum": 335872,
+      "default": 8192,
+      "description": "Sandbox memory limit in MiB."
+    },
+    "gpu": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "Modal GPU specification (e.g. 'T4', 'L4', 'A10G', 'L40S', 'A100-40GB', 'A100-80GB', 'H100', 'H200', 'B200', or multi-GPU such as 'H100:2'), or null for CPU-only.",
+      "examples": [
+        null,
+        "T4",
+        "L4",
+        "A10G",
+        "L40S",
+        "A100-40GB",
+        "A100-80GB",
+        "H100",
+        "H100:2"
+      ]
+    },
+    "sandboxTimeoutSec": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 86400,
+      "default": 3600,
+      "description": "Hard upper lifetime of a single Modal sandbox container in seconds."
+    },
+    "idleTimeoutSec": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400,
+      "default": 600,
+      "description": "Inactivity window in seconds before snapshotting the filesystem and terminating the container ($0 idle). Set 0 to disable auto-hibernation."
+    },
+    "maxArchiveMb": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2048,
+      "default": 100,
+      "description": "Maximum workspace sync archive size in MiB."
+    },
+    "syncDotEnv": {
+      "type": "boolean",
+      "default": false,
+      "description": "Global-only (~/.pi/agent/modal-backend.json). Allow syncing .env and .env.* files into the sandbox. Stripped with a warning if present in project .pi/modal.json."
+    },
+    "allowHomeDirSync": {
+      "type": "boolean",
+      "default": false,
+      "description": "Global-only (~/.pi/agent/modal-backend.json). Override the guard blocking $HOME as a workspace sync root. Stripped with a warning if present in project .pi/modal.json."
+    },
+    "widget": {
+      "type": "boolean",
+      "default": true,
+      "description": "Display the 2-line pi-modal TUI status widget while mode is 'bash' or 'full'."
+    },
+    "workerModel": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "Default cloud model for modal-worker subagents, formatted as 'provider/model' or 'model'.",
+      "examples": [
+        null,
+        "anthropic/claude-sonnet-4-5",
+        "openai/gpt-5.4"
+      ]
+    },
+    "ports": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535
+      },
+      "description": "Container TCP ports exposed via Modal encrypted HTTPS tunnels (*.modal.host)."
+    },
+    "volumes": {
+      "type": "object",
+      "default": {},
+      "description": "Persistent Modal Volumes mounted into the sandbox. Mount paths must be absolute and cannot target '/', '/workspace', or '/tmp/pi-*'.",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "image": {
+      "type": "object",
+      "default": {},
+      "additionalProperties": false,
+      "description": "Deterministic container image layers built on top of Debian Slim + Python 3.12 + Node 22 + Pi CLI.",
+      "properties": {
+        "apt": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Debian apt packages installed via apt-get."
+        },
+        "pip": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Python packages installed via pip."
+        },
+        "npm": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Global npm packages installed via npm install -g."
+        },
+        "commands": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Shell commands executed during container image construction."
+        },
+        "env": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Static environment variables baked into the container image."
+        },
+        "piVersion": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional @earendil-works/pi-coding-agent version pinned inside the container image."
+        }
+      }
+    },
+    "localCommandPrefixes": {
+      "type": "array",
+      "default": [
+        "git push",
+        "git pull",
+        "git fetch",
+        "git remote",
+        "gh ",
+        "ssh ",
+        "scp ",
+        "rsync ",
+        "sudo ",
+        "systemctl ",
+        "journalctl ",
+        "docker ",
+        "podman ",
+        "xdg-open ",
+        "agent-browser",
+        "modal "
+      ],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Command prefixes routed to the local host in 'bash' and 'full' modes unless overridden with @modal."
+    },
+    "localCommandRegexes": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Case-insensitive regular expressions matching commands that should run on the local host."
+    }
+  }
+}

@@ -1,0 +1,60 @@
+# Dependencies & environments
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Build, test & cache artifacts
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+*.tsbuildinfo
+*.log
+*.tmp
+*.sock
+
+# Editor & OS junk
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Plan, handoff, scratch & local agent/tooling files
+PLAN*.md
+HANDOFF*.md
+TASKS.md
+implementation_plan.md
+walkthrough.md
+docs/plans/
+docs/superpowers/
+.superpowers/
+.pi/
+.pi-lens/
+.pi-glla/
+.archify/
+graphify-out/
+
+# Secrets, tokens & credentials
+.env
+.env.*
+!.env.example
+.dev.vars
+.modal.toml
+auth.json
+*credentials*.json
+*secret*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+.npmrc
+.pypirc
+.netrc
