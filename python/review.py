@@ -1,5 +1,6 @@
 """Local review bundles; compare touched files against the uploaded baseline."""
 
+import difflib
 import fcntl
 import hashlib
 import io
@@ -53,6 +54,80 @@ def save_bundle(agent, root, baseline, changes, deleted, sync_env):
     return bundle
 
 
+def pending_reviews(root, parent):
+    for manifest in sorted(parent.glob("*/review.json")):
+        if manifest.parent.is_symlink() or (manifest.parent / "applied").exists():
+            continue
+        try:
+            workspace = json.loads(manifest.read_text())["root"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if workspace == str(root.resolve()):
+            yield manifest.parent.name
+
+
+def preview(root, bundle):
+    try:
+        manifest = json.loads((bundle / "review.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Cannot read review manifest: {exc}") from exc
+    if manifest["root"] != str(root.resolve()):
+        raise RuntimeError("Review belongs to another workspace")
+    entries = {}
+    archive = bundle / "changes.tar.gz"
+    if archive.stat().st_size:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar:
+                if member.name not in manifest["expected"]:
+                    continue
+                stream = (
+                    tar.extractfile(member) if member.isfile() and member.size <= 32768 else None
+                )
+                entries[member.name] = (
+                    stream.read()
+                    if stream
+                    else (os.fsencode(member.linkname) if member.issym() else None)
+                )
+    for rel, expected in manifest["expected"].items():
+        path = validate_safe_relpath(root, rel)
+        actual = host_fingerprint(path)
+        yield (
+            ("CONFLICT " if actual != expected else "")
+            + ("change " if rel in entries else "delete ")
+            + ascii(rel)
+        )
+        before = b""
+        if path.is_symlink():
+            before = os.fsencode(os.readlink(path))
+        elif path.is_file():
+            before = path.read_bytes() if path.stat().st_size <= 32768 else None
+        after = entries.get(rel, b"")
+        if before is None or after is None or b"\0" in before or b"\0" in after:
+            yield "(large or binary content omitted)"
+            continue
+        lines = difflib.unified_diff(
+            before.decode(errors="replace").splitlines(),
+            after.decode(errors="replace").splitlines(),
+            fromfile="checkout",
+            tofile="bundle",
+            lineterm="",
+        )
+        for line in lines:
+            yield "".join(c if c.isprintable() else ascii(c)[1:-1] for c in line)
+
+
+def host_fingerprint(path):
+    if path.is_symlink():
+        return ["link", os.readlink(path)]
+    if path.is_file():
+        with path.open("rb") as stream:
+            return [
+                hashlib.file_digest(stream, "sha256").hexdigest(),
+                bool(path.stat().st_mode & 0o100),
+            ]
+    return ["directory"] if path.exists() else None
+
+
 def apply_bundle(root, bundle):
     try:
         manifest = json.loads((bundle / "review.json").read_text())
@@ -64,13 +139,7 @@ def apply_bundle(root, bundle):
         fcntl.flock(lock, fcntl.LOCK_EX)
         for rel, expected in manifest["expected"].items():
             path = validate_safe_relpath(root, rel)
-            actual = None
-            if path.is_symlink():
-                actual = ["link", os.readlink(path)]
-            elif path.is_file():
-                actual = fingerprint(path.read_bytes(), path.stat().st_mode)
-            elif path.exists():
-                actual = ["directory"]
+            actual = host_fingerprint(path)
             if actual != expected:
                 raise RuntimeError(f"Workspace conflict: {rel}; retained {bundle}")
         return apply_sync_back(

@@ -46,6 +46,7 @@ const MODAL_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> =
 	{ value: "status", description: "Show sandbox status, uptime, cost, tunnels & volumes" },
 	{ value: "widget", description: "Toggle TUI status widget (widget [on|off])" },
 	{ value: "doctor", description: "Run SDK, auth, provider, config & subagent checks" },
+	{ value: "review", description: "List, diff, or apply local workspace reviews" },
 	{ value: "rules", description: "Show local vs Modal bash routing rules" },
 	{ value: "scale", description: "Resize compute (scale <cpu> [memoryMb])" },
 	{ value: "gpu", description: "Attach or detach GPU (gpu <type|off>)" },
@@ -436,6 +437,17 @@ export default function modalBackendExtension(pi: ExtensionAPI): void {
 				}
 				return `Updated sandbox config (state=${status.state}).`;
 			};
+
+			if (sub === "review") {
+				const list = !arg1 || arg1 === "list";
+				const valid = list ? !arg2 : (arg1 === "diff" || arg1 === "apply") && arg2 && /^\w+$/.test(arg2) && tokens.length === 3;
+				if (!valid) return safeNotify(ctx, "Usage: /modal review [list|diff <id>|apply <id>]", "warning");
+				const result = await pi.exec(path.join(packageRoot, "bin", "pi-modal-worker"), list ? ["--reviews"] : [`--${arg1}`, arg2!], { cwd: localCwd, timeout: 60000 });
+				const message = result.code === 0 ? result.stdout.trim() || "No pending reviews." : result.stderr.trim() || "Review failed.";
+				if (ctx.hasUI) safeNotify(ctx, message, result.code === 0 ? "info" : "error");
+				else console.error(message);
+				return;
+			}
 
 			if (sub === "off") {
 				if (bridge.isRunning()) {

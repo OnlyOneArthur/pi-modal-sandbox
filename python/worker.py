@@ -35,7 +35,7 @@ from pi_modal_core import (
     run_doctor_checks,
     to_bytes,
 )
-from review import apply_bundle, save_bundle
+from review import apply_bundle, pending_reviews, preview, save_bundle
 
 
 def log(msg: str) -> None:
@@ -454,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--apply", metavar="REVIEW_ID", help="Apply a saved review in its original workspace."
     )
+    parser.add_argument("--reviews", action="store_true", help="List pending local reviews")
+    parser.add_argument("--diff", metavar="REVIEW_ID", help="Preview a saved review")
     args = parser.parse_args(argv)
 
     if args.version:
@@ -461,10 +463,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        if args.apply:
-            if not args.apply.replace("_", "").isalnum():
+        if args.reviews:
+            for name in pending_reviews(Path.cwd(), resolve_pi_agent_dir() / "modal-reviews"):
+                print(name)
+            return 0
+        if args.apply or args.diff:
+            name = args.apply or args.diff
+            if not name.replace("_", "").isalnum():
                 raise ValueError("Invalid review ID")
-            apply_bundle(Path.cwd(), resolve_pi_agent_dir() / "modal-reviews" / args.apply)
+            bundle = resolve_pi_agent_dir() / "modal-reviews" / name
+            if bundle.is_symlink():
+                raise ValueError("Invalid review directory")
+            if args.diff:
+                for line in preview(Path.cwd(), bundle):
+                    print(line)
+            else:
+                apply_bundle(Path.cwd(), bundle)
+                (bundle / "applied").touch()
+                print("Applied " + name)
             return 0
         if args.doctor:
             return run_doctor(as_json=args.as_json, allow_unauthed=args.allow_unauthed)
