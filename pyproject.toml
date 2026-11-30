@@ -1,0 +1,26 @@
+[project]
+name = "pi-modal"
+version = "0.1.0"
+description = "On-demand Modal serverless cloud backend, HTTPS port tunnels, persistent volumes, and parallel cloud subagents for Pi coding agent"
+requires-python = ">=3.11"
+dependencies = [
+    "modal>=0.73",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+python_files = ["test_*.py"]
+pythonpath = ["python"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100

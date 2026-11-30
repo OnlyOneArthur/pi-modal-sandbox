@@ -1,0 +1,91 @@
+{
+  "name": "pi-modal",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "On-demand Modal serverless cloud backend, HTTPS port tunnels, persistent volumes, and parallel cloud subagents for Pi coding agent",
+  "author": "Arthur",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OnlyOneArthur/pi-modal.git"
+  },
+  "homepage": "https://github.com/OnlyOneArthur/pi-modal#readme",
+  "bugs": {
+    "url": "https://github.com/OnlyOneArthur/pi-modal/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-coding-agent",
+    "modal",
+    "sandbox",
+    "cloud",
+    "gpu",
+    "subagents"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "bin",
+    "python",
+    "schema",
+    "skills",
+    "src",
+    "CHANGELOG.md",
+    "LICENSE",
+    "README.md",
+    "pyproject.toml"
+  ],
+  "bin": {
+    "pi-modal-bridge": "./bin/pi-modal-bridge",
+    "pi-modal-worker": "./bin/pi-modal-worker"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:ts": "node --experimental-strip-types --test tests/ts/*.test.ts",
+    "test:py": "uv run --extra dev pytest",
+    "lint:py": "uv run --extra dev ruff check python tests/python",
+    "test": "npm run typecheck && npm run test:ts && npm run lint:py && npm run test:py",
+    "doctor": "./bin/pi-modal-bridge --doctor"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-agent-core": {
+      "optional": true
+    },
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
+    "@types/node": "^22.0.0",
+    "typebox": "^1.4.7",
+    "typescript": "^5.8.0"
+  }
+}

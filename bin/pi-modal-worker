@@ -1,0 +1,62 @@
+#!/bin/sh
+set -eu
+
+# Resolve symlinks portably across Linux and macOS.
+SCRIPT_PATH="$0"
+while [ -L "$SCRIPT_PATH" ]; do
+    LINK_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+    TARGET="$(readlink "$SCRIPT_PATH")"
+    case "$TARGET" in
+        /*) SCRIPT_PATH="$TARGET" ;;
+        *) SCRIPT_PATH="$LINK_DIR/$TARGET" ;;
+    esac
+done
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+
+export PYTHONPATH="$REPO_ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
+TARGET_SCRIPT="$REPO_ROOT/python/worker.py"
+
+has_modal() {
+    "$1" -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("modal") else 1)' >/dev/null 2>&1
+}
+
+# 1. Explicit override
+if [ -n "${PI_MODAL_PYTHON:-}" ] && [ -x "$PI_MODAL_PYTHON" ]; then
+    exec "$PI_MODAL_PYTHON" -u "$TARGET_SCRIPT" "$@"
+fi
+
+# 2. Local project virtualenv
+VENV_PY="$REPO_ROOT/.venv/bin/python"
+if [ -x "$VENV_PY" ] && has_modal "$VENV_PY"; then
+    exec "$VENV_PY" -u "$TARGET_SCRIPT" "$@"
+fi
+
+# 3. uv tool install modal virtualenv
+UV_TOOL_PY="${HOME:-}/.local/share/uv/tools/modal/bin/python"
+if [ -n "${HOME:-}" ] && [ -x "$UV_TOOL_PY" ]; then
+    exec "$UV_TOOL_PY" -u "$TARGET_SCRIPT" "$@"
+fi
+
+# 4. Shebang interpreter of `modal` CLI on PATH
+MODAL_BIN="$(command -v modal 2>/dev/null || true)"
+if [ -n "$MODAL_BIN" ] && [ -r "$MODAL_BIN" ]; then
+    SHEBANG="$(head -n 1 "$MODAL_BIN" 2>/dev/null || true)"
+    case "$SHEBANG" in
+        '#!'*)
+            INTERP="${SHEBANG#\#!}"
+            FIRST_WORD="$(printf '%s' "$INTERP" | awk '{print $1}')"
+            if [ -n "$FIRST_WORD" ] && [ "$FIRST_WORD" != "/usr/bin/env" ] && [ -x "$FIRST_WORD" ] && has_modal "$FIRST_WORD"; then
+                exec "$FIRST_WORD" -u "$TARGET_SCRIPT" "$@"
+            fi
+            ;;
+    esac
+fi
+
+# 5. Ephemeral uv run fallback
+if command -v uv >/dev/null 2>&1; then
+    exec uv run --quiet --python 3.12 --with "modal>=0.73" python -u "$TARGET_SCRIPT" "$@"
+fi
+
+# 6. Final system python3 fallback
+exec python3 -u "$TARGET_SCRIPT" "$@"
