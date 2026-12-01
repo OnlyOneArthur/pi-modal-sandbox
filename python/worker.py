@@ -12,11 +12,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from pi_modal_core import (
     DEFAULT_MAX_ARCHIVE_MB,
+    EXCLUDED_WALK_DIRS,
     STDIN_CHUNK_BYTES,
     VERSION,
     ImageSpec,
@@ -35,6 +37,7 @@ from pi_modal_core import (
     resolve_volumes,
     run_doctor_checks,
     to_bytes,
+    validate_config_bounds,
 )
 
 
@@ -43,13 +46,26 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
+def _build_worker_exclude_content() -> str:
+    lines = [".git/"] + [f"{d}/" for d in sorted(EXCLUDED_WALK_DIRS - {".git"})]
+    return "\n".join(lines) + "\n"
+
+
 def resolve_worker_runtime_config(
     cwd: Path,
     agent_dir: Path,
+    trusted_project: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Merge defaults -> global modal-backend.json -> project .pi/modal.json -> env overrides."""
+    env_map = os.environ if env is None else env
     global_cfg = load_global_modal_config(agent_dir)
-    project_cfg, trust_warnings = load_project_modal_config_with_warnings(cwd)
+    project_cfg, trust_warnings = load_project_modal_config_with_warnings(
+        cwd,
+        trusted_project=trusted_project,
+        global_cfg=global_cfg,
+        env=env_map,
+    )
     for warn in trust_warnings:
         log(f"warning: {warn}")
 
@@ -78,27 +94,24 @@ def resolve_worker_runtime_config(
         if key in global_cfg:
             merged[key] = global_cfg[key]
 
-    # Project scope can override non-security fields only (trust keys already stripped).
+    # Project scope can override privileged keys only when project is explicitly trusted.
     for key in ("cpu", "memoryMb", "gpu", "sandboxTimeoutSec", "maxArchiveMb", "image", "volumes"):
         if key in project_cfg:
             merged[key] = project_cfg[key]
 
-    if os.environ.get("PI_MODAL_CPU"):
-        merged["cpu"] = float(os.environ["PI_MODAL_CPU"])
-    if os.environ.get("PI_MODAL_MEMORY_MB"):
-        merged["memoryMb"] = int(os.environ["PI_MODAL_MEMORY_MB"])
-    if "PI_MODAL_GPU" in os.environ:
-        raw_gpu = os.environ["PI_MODAL_GPU"].strip()
+    if env_map.get("PI_MODAL_CPU"):
+        merged["cpu"] = env_map["PI_MODAL_CPU"]
+    if env_map.get("PI_MODAL_MEMORY_MB"):
+        merged["memoryMb"] = env_map["PI_MODAL_MEMORY_MB"]
+    if "PI_MODAL_GPU" in env_map:
+        raw_gpu = env_map["PI_MODAL_GPU"].strip()
         merged["gpu"] = None if (not raw_gpu or raw_gpu.lower() in {"off", "none"}) else raw_gpu
-    if os.environ.get("PI_MODAL_TIMEOUT_SEC"):
-        merged["sandboxTimeoutSec"] = int(os.environ["PI_MODAL_TIMEOUT_SEC"])
-    if os.environ.get("PI_MODAL_MAX_ARCHIVE_MB"):
-        merged["maxArchiveMb"] = int(os.environ["PI_MODAL_MAX_ARCHIVE_MB"])
+    if env_map.get("PI_MODAL_TIMEOUT_SEC"):
+        merged["sandboxTimeoutSec"] = env_map["PI_MODAL_TIMEOUT_SEC"]
+    if env_map.get("PI_MODAL_MAX_ARCHIVE_MB"):
+        merged["maxArchiveMb"] = env_map["PI_MODAL_MAX_ARCHIVE_MB"]
 
-    merged["cpu"] = float(merged["cpu"])
-    merged["memoryMb"] = int(merged["memoryMb"])
-    merged["sandboxTimeoutSec"] = int(merged["sandboxTimeoutSec"])
-    merged["maxArchiveMb"] = int(merged["maxArchiveMb"])
+    merged.update(validate_config_bounds(merged))
     merged["volumes"] = normalize_volume_map(merged.get("volumes"))
     return merged
 
@@ -282,6 +295,8 @@ def run_worker() -> int:
         )
 
     cfg = resolve_pi_cloud_config(cwd=cwd, agent_dir=agent_dir)
+    if cfg.get("warning"):
+        log(f"warning: {cfg['warning']}")
     workspace_tar, file_count = build_workspace_tar_gz(
         cwd, max_mb=max_mb, sync_dot_env=sync_dot_env
     )
@@ -340,14 +355,18 @@ def run_worker() -> int:
             if workspace_tar
             else ""
         )
+        exclude_content = _build_worker_exclude_content()
+        exclude_file = f"{sync_git_dir}/info/exclude"
         prep_script = (
             f"chmod 700 {shlex.quote(pi_agent_remote)} && "
             f"mkdir -p {shlex.quote(ws_dir)} && cd {shlex.quote(ws_dir)} && "
             f"{unpack_part}"
             f"GIT_DIR={shlex.quote(sync_git_dir)} GIT_WORK_TREE={shlex.quote(ws_dir)} git init -q && "
+            f"mkdir -p {shlex.quote(f'{sync_git_dir}/info')} && "
+            f"printf '%s' {shlex.quote(exclude_content)} > {shlex.quote(exclude_file)} && "
             f'GIT_DIR={shlex.quote(sync_git_dir)} GIT_WORK_TREE={shlex.quote(ws_dir)} git config user.email "modal-worker@pi.local" && '
             f'GIT_DIR={shlex.quote(sync_git_dir)} GIT_WORK_TREE={shlex.quote(ws_dir)} git config user.name "pi-modal-worker" && '
-            f"GIT_DIR={shlex.quote(sync_git_dir)} GIT_WORK_TREE={shlex.quote(ws_dir)} git add -f -A && "
+            f"GIT_DIR={shlex.quote(sync_git_dir)} GIT_WORK_TREE={shlex.quote(ws_dir)} git add -A && "
             f'GIT_DIR={shlex.quote(sync_git_dir)} GIT_WORK_TREE={shlex.quote(ws_dir)} git commit -q --allow-empty -m "pi-modal-baseline"'
         )
         rc, _, err = runner.run_exec(["sh", "-c", prep_script])
@@ -387,14 +406,24 @@ def run_worker() -> int:
             sys.stderr.flush()
 
         if sync_enabled and (pi_rc == 0 or sync_on_error):
+            max_bytes = max_mb * 1024 * 1024
             git_env = f"GIT_DIR={shlex.quote(sync_git_dir)} GIT_WORK_TREE={shlex.quote(ws_dir)}"
+            changed_bin = shlex.quote(f"{tmp_dir}/changed.bin")
+            deleted_bin = shlex.quote(f"{tmp_dir}/deleted.bin")
+            changes_tar_path = shlex.quote(f"{tmp_dir}/changes.tar.gz")
             export_script = (
                 f"cd {shlex.quote(ws_dir)} && "
                 f"{git_env} git add -A && "
-                f"{git_env} git diff --cached --name-only --diff-filter=ACMRTUXB -z HEAD > {shlex.quote(f'{tmp_dir}/changed.bin')} && "
-                f"{git_env} git diff --cached --name-only --diff-filter=D -z HEAD > {shlex.quote(f'{tmp_dir}/deleted.bin')} && "
-                f'if [ -s {shlex.quote(f"{tmp_dir}/changed.bin")} ]; then '
-                f"tar --null -T {shlex.quote(f'{tmp_dir}/changed.bin')} -czf {shlex.quote(f'{tmp_dir}/changes.tar.gz')}; "
+                f"{git_env} git diff --cached --name-only --diff-filter=ACMRTUXB -z HEAD > {changed_bin} && "
+                f"{git_env} git diff --cached --name-only --diff-filter=D -z HEAD > {deleted_bin} && "
+                f"if [ -s {changed_bin} ]; then "
+                f"tar --null -T {changed_bin} -czf {changes_tar_path} && "
+                f"size=$(wc -c < {changes_tar_path} | tr -d '[:space:]') && "
+                f'if [ "$size" -gt {max_bytes} ]; then '
+                f'echo "Workspace export archive is ${{size}} bytes, exceeding maxArchiveMb={max_mb} ({max_bytes} bytes)." >&2; '
+                f"rm -f {changes_tar_path}; "
+                "exit 27; "
+                "fi; "
                 "fi"
             )
             exp_rc, _, exp_err = runner.run_exec(["sh", "-c", export_script])
@@ -403,6 +432,11 @@ def run_worker() -> int:
                     f"Workspace diff export failed (exit {exp_rc}): {exp_err.decode('utf-8', errors='replace').strip()}"
                 )
             changes_tar = download_bytes(runner, f"{tmp_dir}/changes.tar.gz")
+            if len(changes_tar) > max_bytes:
+                raise RuntimeError(
+                    f"Workspace export archive is {len(changes_tar) / (1024 * 1024):.1f} MiB,"
+                    f" exceeding maxArchiveMb={max_mb}."
+                )
             deleted_nul = download_bytes(runner, f"{tmp_dir}/deleted.bin")
             changed_list, deleted_list = apply_sync_back(
                 cwd, changes_tar, deleted_nul, sync_dot_env=sync_dot_env

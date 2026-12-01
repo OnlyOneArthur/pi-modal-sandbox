@@ -33,9 +33,20 @@ if [ -x "$VENV_PY" ] && has_modal "$VENV_PY"; then
 fi
 
 # 3. uv tool install modal virtualenv
-UV_TOOL_PY="${HOME:-}/.local/share/uv/tools/modal/bin/python"
-if [ -n "${HOME:-}" ] && [ -x "$UV_TOOL_PY" ]; then
-    exec "$UV_TOOL_PY" -u "$TARGET_SCRIPT" "$@"
+if [ -n "${UV_TOOL_DIR:-}" ]; then
+    UV_TOOLS_BASE="$UV_TOOL_DIR"
+elif [ -n "${XDG_DATA_HOME:-}" ]; then
+    UV_TOOLS_BASE="$XDG_DATA_HOME/uv/tools"
+elif [ -n "${HOME:-}" ]; then
+    UV_TOOLS_BASE="$HOME/.local/share/uv/tools"
+else
+    UV_TOOLS_BASE=""
+fi
+if [ -n "$UV_TOOLS_BASE" ]; then
+    UV_TOOL_PY="$UV_TOOLS_BASE/modal/bin/python"
+    if [ -x "$UV_TOOL_PY" ] && has_modal "$UV_TOOL_PY"; then
+        exec "$UV_TOOL_PY" -u "$TARGET_SCRIPT" "$@"
+    fi
 fi
 
 # 4. Shebang interpreter of `modal` CLI on PATH
@@ -55,7 +66,7 @@ fi
 
 # 5. Ephemeral uv run fallback
 if command -v uv >/dev/null 2>&1; then
-    exec uv run --quiet --python 3.12 --with "modal>=0.73" python -u "$TARGET_SCRIPT" "$@"
+    exec uv run --no-project --quiet --python 3.12 --with "modal>=0.73" python -u "$TARGET_SCRIPT" "$@"
 fi
 
 # 6. Final system python3 fallback
