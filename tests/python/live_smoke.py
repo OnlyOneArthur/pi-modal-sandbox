@@ -12,6 +12,7 @@ Verifies:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -61,8 +62,12 @@ class LiveBridgeClient:
             msg = json.loads(line)
             if msg.get("event") == "output":
                 req_id = str(msg.get("id") or "")
+                if msg.get("dataB64") is not None:
+                    chunk_text = base64.b64decode(msg["dataB64"]).decode("utf-8", errors="replace")
+                else:
+                    chunk_text = str(msg.get("data") or "")
                 with self._lock:
-                    self.output_chunks.setdefault(req_id, []).append(str(msg.get("data") or ""))
+                    self.output_chunks.setdefault(req_id, []).append(chunk_text)
             elif msg.get("event") == "state":
                 print(
                     f"[state] state={msg.get('state')} activity={msg.get('activity')}"
