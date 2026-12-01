@@ -548,11 +548,17 @@ try:
             rg_bin = shutil.which("rg")
             if rg_bin:
                 clean_pat = pattern[2:] if pattern.startswith("./") else pattern
-                cmd = [rg_bin, "--files", "--hidden", "--glob=!.git", "--glob=!node_modules"]
+                cmd = [
+                    rg_bin,
+                    "--files",
+                    "--hidden",
+                    f"--glob={clean_pat}",
+                    "--glob=!.git",
+                    "--glob=!node_modules",
+                ]
                 for ig in ignore:
                     ig_val = ig[1:] if ig.startswith("!") else ig
                     cmd.append(f"--glob=!{ig_val}")
-                cmd.append(f"--glob={clean_pat}")
                 is_dir_search = os.path.isdir(norm_search)
                 if is_dir_search:
                     cmd.extend(["--", "."])
@@ -1329,8 +1335,8 @@ class ModalBridge:
                 "cpu": float(spec_src.get("cpu") or 4),
                 "memoryMb": int(spec_src.get("memoryMb") or 8192),
                 "gpu": spec_src.get("gpu") or None,
-                "ports": list(self.config.get("ports") or []),
-                "volumes": dict(self.config.get("volumes") or {}),
+                "ports": list(spec_src.get("ports") or []),
+                "volumes": dict(spec_src.get("volumes") or {}),
                 "tunnels": dict(self.tunnels),
                 "sandboxId": self.backend.sandbox_id if self.backend else None,
                 "snapshotImageId": self.snapshot_image_id,
@@ -1382,8 +1388,8 @@ class ModalBridge:
             "gpu": spec_src.get("gpu") or None,
             "activeOps": self.active_ops,
             "idleTimeoutSec": self.config.get("idleTimeoutSec"),
-            "ports": list(self.config.get("ports") or []),
-            "volumes": dict(self.config.get("volumes") or {}),
+            "ports": list(spec_src.get("ports") or []),
+            "volumes": dict(spec_src.get("volumes") or {}),
             "tunnels": dict(self.tunnels),
             "activity": self.activity,
         }
@@ -1405,7 +1411,7 @@ class ModalBridge:
                 if val is None or isinstance(val, bool):
                     raise ValueError(f"Invalid memoryMb value: {val!r}")
                 num = float(val)
-                if not math.isfinite(num):
+                if not math.isfinite(num) or not num.is_integer():
                     raise ValueError(f"Invalid memoryMb value: {val!r}")
                 mem_val = int(num)
                 if mem_val < MEMORY_MB_MIN or mem_val > MEMORY_MB_MAX:
@@ -1420,7 +1426,7 @@ class ModalBridge:
                 if val is None or isinstance(val, bool):
                     raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
                 num = float(val)
-                if not math.isfinite(num):
+                if not math.isfinite(num) or not num.is_integer():
                     raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
                 st_val = int(num)
                 if st_val < SANDBOX_TIMEOUT_MIN or st_val > SANDBOX_TIMEOUT_MAX:
@@ -1447,7 +1453,7 @@ class ModalBridge:
                 if val is None or isinstance(val, bool):
                     raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
                 num = float(val)
-                if not math.isfinite(num):
+                if not math.isfinite(num) or not num.is_integer():
                     raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
                 max_val = int(num)
                 if max_val < MAX_ARCHIVE_MB_MIN or max_val > MAX_ARCHIVE_MB_MAX:
@@ -1959,6 +1965,8 @@ class ModalBridge:
                     prev_src.get("cpu"),
                     prev_src.get("memoryMb"),
                     prev_src.get("gpu"),
+                    tuple(prev_src.get("ports") or ()),
+                    dict(prev_src.get("volumes") or {}),
                 )
                 self.config.update(validated)
                 next_src = self._effective_spec_source_locked()
@@ -1966,6 +1974,8 @@ class ModalBridge:
                     next_src.get("cpu"),
                     next_src.get("memoryMb"),
                     next_src.get("gpu"),
+                    tuple(next_src.get("ports") or ()),
+                    dict(next_src.get("volumes") or {}),
                 )
                 if next_specs != prev_specs:
                     self._emit_state()
@@ -2115,7 +2125,8 @@ class ModalBridge:
 
     def handle_tunnel_list(self, _params: dict[str, Any]) -> dict[str, Any]:
         with self.lifecycle_lock:
-            ports = list(self.config.get("ports") or [])
+            spec_src = self._effective_spec_source_locked()
+            ports = list(spec_src.get("ports") or [])
             backend = self.backend if self.state == "running" else None
             if backend is None:
                 self.tunnels = {}

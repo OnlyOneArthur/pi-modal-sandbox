@@ -1441,6 +1441,30 @@ def test_fs_op_stat_avoids_listdir_and_find_os_walk_fallback(tmp_path: Path) -> 
     assert walk_resp["ok"] is True
     assert set(walk_resp["data"]["results"]) == {"src/a.ts", "src/sub/b.ts"}
 
+    # Verify op == "find" rg branch honors file-level and nested-path ignore (positive glob first).
+    rg_harness = (
+        "import shutil\n"
+        "_orig_which = shutil.which\n"
+        "shutil.which = lambda name: None if name in ('fd', 'fdfind') else _orig_which(name)\n"
+        + bridge_mod.REMOTE_FS_OP_PY
+    )
+    proc_rg = subprocess.run(
+        [sys.executable, "-c", rg_harness],
+        input=json.dumps(
+            {
+                "op": "find",
+                "searchPath": str(tmp_path),
+                "pattern": "**/*.ts",
+                "ignore": ["b.ts", "src/ignored/*.ts"],
+            }
+        ).encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    rg_resp = json.loads(proc_rg.stdout.decode("utf-8"))
+    assert rg_resp["ok"] is True
+    assert set(rg_resp["data"]["results"]) == {"src/a.ts"}
+
 
 def test_exec_bash_timed_out_vs_exit_124_and_data_b64_only(
     bridge: BridgeProcess, tmp_path: Path
@@ -1494,12 +1518,15 @@ def test_config_bounds_running_configure_guards_stop_and_error_handling(
             {"cpu": 65},
             {"memoryMb": 64},
             {"memoryMb": 400000},
+            {"memoryMb": 1024.5},
             {"sandboxTimeoutSec": 30},
             {"sandboxTimeoutSec": 90000},
+            {"sandboxTimeoutSec": 120.5},
             {"idleTimeoutSec": -1},
             {"idleTimeoutSec": 90000},
             {"maxArchiveMb": 0},
             {"maxArchiveMb": 4096},
+            {"maxArchiveMb": 10.5},
         ):
             with pytest.raises(ValueError):
                 br.handle_configure(bad_patch)
@@ -1525,10 +1552,21 @@ def test_config_bounds_running_configure_guards_stop_and_error_handling(
         emitted.clear()
 
         # Changing specs via configure while running must NOT emit unapplied specs as running.
-        st_after_cfg = br.handle_configure({"cpu": 8, "memoryMb": 16384, "gpu": "H100"})
+        st_after_cfg = br.handle_configure(
+            {
+                "cpu": 8,
+                "memoryMb": 16384,
+                "gpu": "H100",
+                "ports": [8765],
+                "volumes": {"/cache/x": "vol-x"},
+            }
+        )
         assert st_after_cfg["cpu"] == 0.125
         assert st_after_cfg["memoryMb"] == 128
         assert st_after_cfg["gpu"] is None
+        assert st_after_cfg["ports"] == []
+        assert st_after_cfg["volumes"] == {}
+        assert br.handle_tunnel_list({}) == {"ports": [], "tunnels": {}}
         assert emitted == []
 
         # Push failure skips _pull_remote_delta cleanly.
