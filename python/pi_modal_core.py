@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -13,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -58,17 +61,79 @@ ALWAYS_SECRET_NAMES: frozenset[str] = frozenset(
         ".npmrc",
         ".pypirc",
         ".netrc",
+        ".modal.toml",
+        "auth.json",
+        ".git-credentials",
         "id_rsa",
         "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
     }
+)
+
+ALWAYS_SECRET_PREFIXES: tuple[str, ...] = (
+    "id_rsa.",
+    "id_ed25519.",
+    "id_ecdsa.",
+    "id_dsa.",
+)
+
+ALWAYS_SECRET_SUFFIXES: tuple[str, ...] = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".keystore",
 )
 
 PROJECT_BLOCKED_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "allowHomeDirSync",
         "syncDotEnv",
+        "defaultMode",
+        "localCommandPrefixes",
+        "localCommandRegexes",
+        "trustedProjects",
+        "hostOnlyTools",
+        "allowLlmLocalDirective",
     }
 )
+
+PROJECT_PRIVILEGED_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "volumes",
+        "ports",
+        "image",
+        "workerModel",
+        "gpu",
+        "cpu",
+        "memoryMb",
+        "sandboxTimeoutSec",
+        "idleTimeoutSec",
+        "maxArchiveMb",
+    }
+)
+
+SAFE_EXEC_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PI_SESSION_ID",
+        "PI_PROVIDER",
+        "PI_MODEL",
+        "PI_REASONING_LEVEL",
+    }
+)
+
+CPU_MIN: float = 0.125
+CPU_MAX: float = 64.0
+MEMORY_MB_MIN: int = 128
+MEMORY_MB_MAX: int = 335872
+SANDBOX_TIMEOUT_MIN: int = 60
+SANDBOX_TIMEOUT_MAX: int = 86400
+IDLE_TIMEOUT_MIN: float = 0
+IDLE_TIMEOUT_MAX: float = 86400
+MAX_ARCHIVE_MB_MIN: int = 1
+MAX_ARCHIVE_MB_MAX: int = 2048
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset(
     {
@@ -210,27 +275,44 @@ def detect_pi_version(
     return DEFAULT_PI_VERSION
 
 
-read_pi_version = detect_pi_version
-
-
 def check_modal_auth(
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """Check Modal authentication via env vars or ~/.modal.toml."""
     env_map = os.environ if env is None else env
-    if env_map.get("MODAL_TOKEN_ID") and env_map.get("MODAL_TOKEN_SECRET"):
+    if (env_map.get("MODAL_TOKEN_ID") or "").strip() and (
+        env_map.get("MODAL_TOKEN_SECRET") or ""
+    ).strip():
         return True, "env", None
 
     modal_toml = (home if home is not None else Path.home()) / ".modal.toml"
     if modal_toml.is_file():
         try:
-            text = modal_toml.read_text(encoding="utf-8")
+            raw = modal_toml.read_bytes()
         except OSError as exc:
             return False, None, f"Could not read ~/.modal.toml: {exc}"
-        if "token_id" in text and "token_secret" in text:
-            return True, "~/.modal.toml", None
-        return False, None, "~/.modal.toml does not contain token_id and token_secret"
+        try:
+            parsed = tomllib.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            return False, None, f"Could not parse ~/.modal.toml: {exc}"
+        if isinstance(parsed, dict):
+            for section in parsed.values():
+                if isinstance(section, dict):
+                    token_id = section.get("token_id")
+                    token_secret = section.get("token_secret")
+                    if (
+                        isinstance(token_id, str)
+                        and token_id.strip()
+                        and isinstance(token_secret, str)
+                        and token_secret.strip()
+                    ):
+                        return True, "~/.modal.toml", None
+        return (
+            False,
+            None,
+            "~/.modal.toml has no profile with non-empty token_id and token_secret",
+        )
 
     return False, None, "Modal authentication missing (run: modal setup)"
 
@@ -243,19 +325,151 @@ def has_modal_auth(
     return ok
 
 
+def validate_config_bounds(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize numeric resource/timeout bounds for any present keys."""
+    validated: dict[str, Any] = {}
+
+    if "cpu" in cfg:
+        val = cfg["cpu"]
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"Invalid cpu value: {val!r}")
+        try:
+            cpu_val = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid cpu value: {val!r}") from exc
+        if not math.isfinite(cpu_val) or cpu_val < CPU_MIN or cpu_val > CPU_MAX:
+            raise ValueError(f"cpu must be between {CPU_MIN} and {CPU_MAX}, got {val!r}")
+        validated["cpu"] = cpu_val
+
+    if "memoryMb" in cfg:
+        val = cfg["memoryMb"]
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"Invalid memoryMb value: {val!r}")
+        if isinstance(val, float):
+            if not math.isfinite(val) or not val.is_integer():
+                raise ValueError(f"Invalid memoryMb value: {val!r}")
+            mem_val = int(val)
+        else:
+            try:
+                mem_val = int(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid memoryMb value: {val!r}") from exc
+        if mem_val < MEMORY_MB_MIN or mem_val > MEMORY_MB_MAX:
+            raise ValueError(
+                f"memoryMb must be between {MEMORY_MB_MIN} and {MEMORY_MB_MAX}, got {val!r}"
+            )
+        validated["memoryMb"] = mem_val
+
+    if "sandboxTimeoutSec" in cfg:
+        val = cfg["sandboxTimeoutSec"]
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
+        if isinstance(val, float):
+            if not math.isfinite(val) or not val.is_integer():
+                raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
+            timeout_val = int(val)
+        else:
+            try:
+                timeout_val = int(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}") from exc
+        if timeout_val < SANDBOX_TIMEOUT_MIN or timeout_val > SANDBOX_TIMEOUT_MAX:
+            raise ValueError(
+                f"sandboxTimeoutSec must be between {SANDBOX_TIMEOUT_MIN} and "
+                f"{SANDBOX_TIMEOUT_MAX}, got {val!r}"
+            )
+        validated["sandboxTimeoutSec"] = timeout_val
+
+    if "idleTimeoutSec" in cfg:
+        val = cfg["idleTimeoutSec"]
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"Invalid idleTimeoutSec value: {val!r}")
+        try:
+            idle_val = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid idleTimeoutSec value: {val!r}") from exc
+        if not math.isfinite(idle_val) or idle_val < IDLE_TIMEOUT_MIN or idle_val > IDLE_TIMEOUT_MAX:
+            raise ValueError(
+                f"idleTimeoutSec must be between {IDLE_TIMEOUT_MIN} and "
+                f"{IDLE_TIMEOUT_MAX}, got {val!r}"
+            )
+        validated["idleTimeoutSec"] = idle_val
+
+    if "maxArchiveMb" in cfg:
+        val = cfg["maxArchiveMb"]
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
+        if isinstance(val, float):
+            if not math.isfinite(val) or not val.is_integer():
+                raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
+            archive_val = int(val)
+        else:
+            try:
+                archive_val = int(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid maxArchiveMb value: {val!r}") from exc
+        if archive_val < MAX_ARCHIVE_MB_MIN or archive_val > MAX_ARCHIVE_MB_MAX:
+            raise ValueError(
+                f"maxArchiveMb must be between {MAX_ARCHIVE_MB_MIN} and "
+                f"{MAX_ARCHIVE_MB_MAX}, got {val!r}"
+            )
+        validated["maxArchiveMb"] = archive_val
+
+    return validated
+
+
 def load_global_modal_config(agent_dir: Path | None = None) -> dict[str, Any]:
     resolved = agent_dir if agent_dir is not None else resolve_pi_agent_dir()
     return read_json_if_exists(resolved / "modal-backend.json")
 
 
+def is_project_trusted(
+    cwd: str | Path,
+    trusted_project: bool = False,
+    global_cfg: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when project .pi/modal.json is explicitly trusted by flag, env, or global config."""
+    if trusted_project:
+        return True
+    env_map = os.environ if env is None else env
+    if (env_map.get("PI_MODAL_TRUST_PROJECT") or "").strip() == "1":
+        return True
+    if isinstance(global_cfg, Mapping):
+        trusted_entries = global_cfg.get("trustedProjects")
+        if isinstance(trusted_entries, (list, tuple, set)):
+            try:
+                cwd_real = os.path.realpath(Path(cwd).expanduser())
+            except OSError:
+                return False
+            for entry in trusted_entries:
+                if not isinstance(entry, str) or not entry.strip():
+                    continue
+                try:
+                    if os.path.realpath(Path(entry.strip()).expanduser()) == cwd_real:
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
 def load_project_modal_config_with_warnings(
     cwd: str | Path,
+    trusted_project: bool = False,
+    global_cfg: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Read <cwd>/.pi/modal.json if present, stripping trust-boundary keys."""
+    """Read <cwd>/.pi/modal.json if present, enforcing project config trust boundaries."""
     cfg_path = Path(cwd) / ".pi" / "modal.json"
     if not cfg_path.is_file():
         return {}, []
     raw = read_json_if_exists(cfg_path)
+    trusted = is_project_trusted(
+        cwd,
+        trusted_project=trusted_project,
+        global_cfg=global_cfg,
+        env=env,
+    )
     warnings: list[str] = []
     sanitized: dict[str, Any] = {}
     for key, val in raw.items():
@@ -265,13 +479,30 @@ def load_project_modal_config_with_warnings(
                 "configure it only in personal ~/.pi/agent/modal-backend.json."
             )
             continue
+        if not trusted and key in PROJECT_PRIVILEGED_CONFIG_KEYS:
+            warnings.append(
+                f"Ignored privileged key '{key}' in untrusted project config {cfg_path}; "
+                "add this project path to 'trustedProjects' in ~/.pi/agent/modal-backend.json "
+                "or set PI_MODAL_TRUST_PROJECT=1 to allow it."
+            )
+            continue
         sanitized[key] = val
     return sanitized, warnings
 
 
-def load_project_modal_config(cwd: str | Path) -> dict[str, Any]:
-    """Read <cwd>/.pi/modal.json if present, stripping allowHomeDirSync and syncDotEnv."""
-    sanitized, _ = load_project_modal_config_with_warnings(cwd)
+def load_project_modal_config(
+    cwd: str | Path,
+    trusted_project: bool = False,
+    global_cfg: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read <cwd>/.pi/modal.json if present, enforcing project config trust boundaries."""
+    sanitized, _ = load_project_modal_config_with_warnings(
+        cwd,
+        trusted_project=trusted_project,
+        global_cfg=global_cfg,
+        env=env,
+    )
     return sanitized
 
 
@@ -557,16 +788,26 @@ def _default_model_for_provider(
     return DEFAULT_CLOUD_MODELS.get(provider.lower())
 
 
+def _is_oauth_credential(cred: Any) -> bool:
+    if not isinstance(cred, Mapping):
+        return False
+    cred_type = str(cred.get("type") or "").strip().lower()
+    if cred_type == "oauth":
+        return True
+    return bool(cred.get("refresh") or cred.get("refresh_token"))
+
+
 def resolve_pi_cloud_config(
     cwd: str | Path | None = None,
     agent_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    trusted_project: bool = False,
 ) -> dict[str, Any]:
     """Resolve a cloud-reachable Pi provider, model, and credentials for Modal workers.
 
     Selection precedence:
     1. PI_MODAL_PROVIDER / PI_MODAL_MODEL environment variables
-    2. <cwd>/.pi/modal.json `workerModel` ("provider/model" or "model")
+    2. <cwd>/.pi/modal.json `workerModel` ("provider/model" or "model") when project is trusted
     3. <agent_dir>/settings.json defaultProvider / defaultModel (if cloud-reachable & authenticated)
     4. First authenticated cloud-reachable provider (auth.json, models.json, or standard env vars)
     """
@@ -576,7 +817,16 @@ def resolve_pi_cloud_config(
     settings = read_json_if_exists(resolved_agent_dir / "settings.json")
     models = read_json_if_exists(resolved_agent_dir / "models.json")
     auth = read_json_if_exists(resolved_agent_dir / "auth.json")
-    project_cfg = load_project_modal_config(cwd) if cwd is not None else {}
+    global_cfg = load_global_modal_config(resolved_agent_dir)
+    project_cfg: dict[str, Any] = {}
+    project_warnings: list[str] = []
+    if cwd is not None:
+        project_cfg, project_warnings = load_project_modal_config_with_warnings(
+            cwd,
+            trusted_project=trusted_project,
+            global_cfg=global_cfg,
+            env=env_map,
+        )
 
     raw_providers = models.get("providers") if isinstance(models.get("providers"), dict) else {}
     remote_providers: dict[str, Any] = {}
@@ -625,7 +875,7 @@ def resolve_pi_cloud_config(
 
     provider = ""
     model = ""
-    warning: str | None = None
+    fallback_warning: str | None = None
     explicit_provider = False
 
     if env_provider:
@@ -639,7 +889,7 @@ def resolve_pi_cloud_config(
     else:
         if settings_provider:
             if settings_provider in skipped_local_set:
-                warning = (
+                fallback_warning = (
                     f"Skipped local default provider '{settings_provider}' (loopback baseUrl); "
                 )
             else:
@@ -648,15 +898,17 @@ def resolve_pi_cloud_config(
                     provider = settings_provider
                     model = env_model or wm_model or settings_model
                 else:
-                    warning = (
+                    fallback_warning = (
                         f"Default provider '{settings_provider}' has no cloud credentials; "
                     )
 
         if not provider and available_providers:
             provider = available_providers[0]
-            model = env_model or wm_model or (_default_model_for_provider(provider, settings, remote_providers) or "")
-            if warning:
-                warning += f"selected cloud provider '{provider}'."
+            model = env_model or wm_model or (
+                _default_model_for_provider(provider, settings, remote_providers) or ""
+            )
+            if fallback_warning:
+                fallback_warning += f"selected cloud provider '{provider}'."
 
     if not provider:
         skipped_note = (
@@ -696,15 +948,29 @@ def resolve_pi_cloud_config(
             "Set PI_MODAL_MODEL, .pi/modal.json workerModel, or defaultModel in settings.json."
         )
 
-    if explicit_provider and warning:
-        warning = None
+    warnings_notes: list[str] = []
+    for proj_warn in project_warnings:
+        if "'workerModel'" in proj_warn:
+            warnings_notes.append(proj_warn)
+    if not explicit_provider and fallback_warning:
+        warnings_notes.append(fallback_warning)
+    if _is_oauth_credential(cred):
+        warnings_notes.append(
+            f"Provider '{provider}' uses OAuth credentials (including refresh token) that will be "
+            "copied into the remote sandbox; prefer a scoped API key when running untrusted code."
+        )
+    warning: str | None = " ".join(warnings_notes) if warnings_notes else None
 
     remote_auth: dict[str, Any] = {provider: cred}
     remote_settings = {
         "defaultProvider": provider,
         "defaultModel": model,
     }
-    remote_models = {"providers": remote_providers} if remote_providers else {}
+    selected_model_cfg = remote_providers.get(provider)
+    remote_models: dict[str, Any] = {}
+    if isinstance(selected_model_cfg, Mapping):
+        cleaned_cfg = {k: v for k, v in selected_model_cfg.items() if k != "apiKey"}
+        remote_models = {"providers": {provider: cleaned_cfg}}
 
     return {
         "provider": provider,
@@ -739,12 +1005,23 @@ def is_unsafe_sync_root(
 
 def is_secret_relpath(rel_posix: str, sync_dot_env: bool = False) -> bool:
     """Return True if a workspace-relative path looks like a secret/credential file."""
-    name = PurePosixPath(rel_posix).name
+    norm_posix = rel_posix.replace("\\", "/")
+    posix_path = PurePosixPath(norm_posix)
+    parts_low = tuple(part.lower() for part in posix_path.parts)
+    name = posix_path.name
     low = name.lower()
+
+    if ".ssh" in parts_low:
+        return True
+    for i in range(len(parts_low) - 1):
+        if parts_low[i] == ".aws" and parts_low[i + 1] == "credentials":
+            return True
 
     if low in ALWAYS_SECRET_NAMES:
         return True
-    if low.startswith(("id_rsa.", "id_ed25519.")) or low.endswith(".pem"):
+    if low.startswith(ALWAYS_SECRET_PREFIXES) or low.endswith(ALWAYS_SECRET_SUFFIXES):
+        return True
+    if "credentials" in low and low.endswith(".json"):
         return True
 
     if sync_dot_env:
@@ -759,38 +1036,68 @@ def is_secret_relpath(rel_posix: str, sync_dot_env: bool = False) -> bool:
     return False
 
 
+def _has_git_segment(parts: Sequence[str]) -> bool:
+    return any(part.lower() == ".git" for part in parts)
+
+
 def validate_safe_relpath(root: str | Path, rel_posix: str) -> Path:
-    """Validate rel_posix stays strictly inside root and is not inside .git."""
+    """Validate rel_posix stays strictly inside root, has no .git segment, and traverses no symlinks."""
     if not isinstance(rel_posix, str) or not rel_posix or "\0" in rel_posix:
         raise RuntimeError(f"Unsafe sync path rejected: {rel_posix!r}")
     if rel_posix.startswith(("/", "\\")) or "\\" in rel_posix:
         raise RuntimeError(f"Unsafe sync path rejected: {rel_posix!r}")
 
     raw_parts = PurePosixPath(rel_posix).parts
-    if not raw_parts or ".." in raw_parts or raw_parts[0] in (".", "..", ".git"):
+    if (
+        not raw_parts
+        or ".." in raw_parts
+        or raw_parts[0] in (".", "..")
+        or _has_git_segment(raw_parts)
+    ):
         raise RuntimeError(f"Unsafe sync path rejected: {rel_posix!r}")
 
     norm = posixpath.normpath(rel_posix)
     norm_parts = PurePosixPath(norm).parts
-    if not norm_parts or norm_parts[0] in (".", "..", ".git") or ".." in norm_parts:
+    if (
+        not norm_parts
+        or norm_parts[0] in (".", "..")
+        or ".." in norm_parts
+        or _has_git_segment(norm_parts)
+    ):
         raise RuntimeError(f"Unsafe sync path rejected: {rel_posix!r}")
 
     root_real = os.path.realpath(root)
-    target = Path(root_real) / norm
+    root_path = Path(root_real)
+
+    cur = root_path
+    for part in norm_parts[:-1]:
+        cur = cur / part
+        if os.path.islink(cur):
+            raise RuntimeError(f"Sync path traverses symlink component: {rel_posix!r}")
+
+    target = root_path.joinpath(*norm_parts)
     parent_real = os.path.realpath(target.parent)
     if parent_real != root_real and not parent_real.startswith(root_real + os.sep):
         raise RuntimeError(f"Sync path escapes workspace root: {rel_posix!r}")
+    if parent_real != root_real:
+        rel_parent_parts = Path(os.path.relpath(parent_real, root_real)).parts
+        if ".." in rel_parent_parts or _has_git_segment(rel_parent_parts):
+            raise RuntimeError(f"Sync path resolves into forbidden directory: {rel_posix!r}")
     return target
 
 
 def is_git_work_tree(cwd: Path) -> bool:
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
@@ -798,17 +1105,30 @@ def collect_workspace_files(cwd: str | Path, sync_dot_env: bool = False) -> list
     root_path = Path(cwd)
     files: list[str] = []
     if is_git_work_tree(root_path):
-        proc = subprocess.run(
-            ["git", "-C", str(root_path), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode == 0:
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root_path),
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
             for raw in proc.stdout.split(b"\0"):
                 if not raw:
                     continue
                 rel = raw.decode("utf-8", errors="surrogateescape")
-                if rel == ".git" or rel.startswith(".git/"):
+                if _has_git_segment(PurePosixPath(rel).parts):
                     continue
                 if is_secret_relpath(rel, sync_dot_env=sync_dot_env):
                     continue
@@ -823,7 +1143,7 @@ def collect_workspace_files(cwd: str | Path, sync_dot_env: bool = False) -> list
         for name in filenames:
             full = walk_root_path / name
             rel = full.relative_to(root_path).as_posix()
-            if rel == ".git" or rel.startswith(".git/"):
+            if _has_git_segment(PurePosixPath(rel).parts):
                 continue
             if is_secret_relpath(rel, sync_dot_env=sync_dot_env):
                 continue
@@ -899,6 +1219,61 @@ def build_workspace_tar_gz(
     return build_tar_gz_for_files(cwd, rel_files, max_mb=max_mb)
 
 
+def _record_ancestor_dirs(norm_posix: str, archive_dirs: set[str], include_self: bool = False) -> None:
+    parts = PurePosixPath(norm_posix).parts
+    limit = len(parts) if include_self else len(parts) - 1
+    for idx in range(1, limit + 1):
+        archive_dirs.add("/".join(parts[:idx]))
+
+
+def _validate_symlink_target(
+    root_real: str,
+    target: Path,
+    rel: str,
+    linkname: str,
+    archive_dirs: set[str],
+) -> None:
+    if not isinstance(linkname, str) or not linkname or "\0" in linkname or "\\" in linkname:
+        raise RuntimeError(f"Unsafe symlink target rejected: {rel!r} -> {linkname!r}")
+    if linkname.endswith(("/", "/.", "/..")) or linkname in (".", ".."):
+        raise RuntimeError(f"Symlink target resolves to a directory: {rel!r} -> {linkname!r}")
+
+    joined = os.path.join(str(target.parent), linkname)
+    cand = os.path.normpath(joined)
+    resolved = os.path.realpath(joined)
+
+    if cand == root_real or not cand.startswith(root_real + os.sep):
+        raise RuntimeError(
+            f"Symlink target escapes workspace root or targets root directory: "
+            f"{rel!r} -> {linkname!r}"
+        )
+    if resolved == root_real or not resolved.startswith(root_real + os.sep):
+        raise RuntimeError(
+            f"Symlink target escapes workspace root or targets root directory: "
+            f"{rel!r} -> {linkname!r}"
+        )
+
+    cand_rel = Path(os.path.relpath(cand, root_real))
+    res_rel = Path(os.path.relpath(resolved, root_real))
+    if (
+        ".." in cand_rel.parts
+        or _has_git_segment(cand_rel.parts)
+        or ".." in res_rel.parts
+        or _has_git_segment(res_rel.parts)
+    ):
+        raise RuntimeError(f"Symlink target enters forbidden path: {rel!r} -> {linkname!r}")
+
+    cand_posix = cand_rel.as_posix()
+    res_posix = res_rel.as_posix()
+    if (
+        os.path.isdir(resolved)
+        or os.path.isdir(cand)
+        or cand_posix in archive_dirs
+        or res_posix in archive_dirs
+    ):
+        raise RuntimeError(f"Symlink target resolves to a directory: {rel!r} -> {linkname!r}")
+
+
 def apply_sync_back(
     cwd: str | Path,
     changes_tar_gz: bytes,
@@ -920,88 +1295,149 @@ def apply_sync_back(
         parsed_deleted = list(deleted_paths)
 
     # Pre-validate all deletions and tar entries before mutating host files.
-    validated_deletes: list[tuple[str, Path]] = []
+    validated_deletes: list[str] = []
     for rel in parsed_deleted:
-        if not rel or is_secret_relpath(rel, sync_dot_env=sync_dot_env):
+        if not rel:
             continue
-        target = validate_safe_relpath(root_real, rel)
-        validated_deletes.append((rel, target))
+        validate_safe_relpath(root_real, rel)
+        if is_secret_relpath(rel, sync_dot_env=sync_dot_env):
+            continue
+        validated_deletes.append(rel)
 
-    validated_members: list[tuple[str, tarfile.TarInfo, Path]] = []
+    validated_members: list[tuple[str, tarfile.TarInfo]] = []
+    archive_dirs: set[str] = set()
     with contextlib.ExitStack() as stack:
         tar_obj: tarfile.TarFile | None = None
         if changes_tar_gz:
             tar_obj = stack.enter_context(
                 tarfile.open(fileobj=io.BytesIO(changes_tar_gz), mode="r:gz")
             )
+            parsed_entries: list[tuple[str, str, tarfile.TarInfo, Path]] = []
+            seen_symlinks: set[str] = set()
+            archive_symlinks: set[str] = set()
+
             for member in tar_obj.getmembers():
                 rel = member.name
                 while rel.startswith("./"):
                     rel = rel[2:]
-                if member.isdir() or not rel:
+                if member.isdir():
+                    rel_dir = rel.rstrip("/")
+                    if not rel_dir or rel_dir == ".":
+                        continue
+                    validate_safe_relpath(root_real, rel_dir)
+                    norm_dir = posixpath.normpath(rel_dir)
+                    parts = PurePosixPath(norm_dir).parts
+                    for idx in range(1, len(parts) + 1):
+                        if "/".join(parts[:idx]) in seen_symlinks:
+                            raise RuntimeError(
+                                f"Sync archive directory traverses symlink member: {rel!r}"
+                            )
+                    _record_ancestor_dirs(norm_dir, archive_dirs, include_self=True)
                     continue
-                if is_secret_relpath(rel, sync_dot_env=sync_dot_env):
+                if not rel or rel == ".":
                     continue
                 target = validate_safe_relpath(root_real, rel)
-                if member.issym():
-                    link_resolved = os.path.realpath(
-                        os.path.join(target.parent, member.linkname)
-                    )
-                    if link_resolved != root_real and not link_resolved.startswith(
-                        root_real + os.sep
-                    ):
+                if is_secret_relpath(rel, sync_dot_env=sync_dot_env):
+                    continue
+                norm = posixpath.normpath(rel)
+                parts = PurePosixPath(norm).parts
+                for idx in range(1, len(parts)):
+                    if "/".join(parts[:idx]) in seen_symlinks:
                         raise RuntimeError(
-                            f"Symlink target escapes workspace root: {rel!r} -> {member.linkname!r}"
+                            f"Sync archive path traverses earlier symlink member: {rel!r}"
                         )
+                _record_ancestor_dirs(norm, archive_dirs, include_self=False)
+                if member.issym():
+                    seen_symlinks.add(norm)
+                    archive_symlinks.add(norm)
                 elif not member.isfile():
                     raise RuntimeError(
                         f"Unsupported tar entry type in sync archive: {rel!r}"
                     )
-                validated_members.append((rel, member, target))
+                parsed_entries.append((rel, norm, member, target))
 
-        for rel, target in validated_deletes:
-            if os.path.lexists(target) and not (target.is_dir() and not target.is_symlink()):
-                os.unlink(target)
+            for rel, norm, member, target in parsed_entries:
+                parts = PurePosixPath(norm).parts
+                for idx in range(1, len(parts)):
+                    if "/".join(parts[:idx]) in archive_symlinks:
+                        raise RuntimeError(
+                            f"Sync archive path traverses symlink member: {rel!r}"
+                        )
+                if member.issym():
+                    if norm in archive_dirs:
+                        raise RuntimeError(
+                            f"Sync archive symlink collides with directory path: {rel!r}"
+                        )
+                    _validate_symlink_target(
+                        root_real, target, rel, member.linkname, archive_dirs
+                    )
+                validated_members.append((rel, member))
+
+        for rel in validated_deletes:
+            live_target = validate_safe_relpath(root_real, rel)
+            if os.path.lexists(live_target) and not (
+                live_target.is_dir() and not live_target.is_symlink()
+            ):
+                os.unlink(live_target)
                 deleted_list.append(rel)
 
         if tar_obj is not None:
-            for rel, member, target in validated_members:
+            for rel, member in validated_members:
                 if member.issym():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if os.path.lexists(target):
-                        os.unlink(target)
-                    os.symlink(member.linkname, target)
+                    live_target = validate_safe_relpath(root_real, rel)
+                    _validate_symlink_target(
+                        root_real, live_target, rel, member.linkname, archive_dirs
+                    )
+                    live_target.parent.mkdir(parents=True, exist_ok=True)
+                    live_target = validate_safe_relpath(root_real, rel)
+                    _validate_symlink_target(
+                        root_real, live_target, rel, member.linkname, archive_dirs
+                    )
+                    if os.path.lexists(live_target):
+                        if live_target.is_dir() and not live_target.is_symlink():
+                            raise RuntimeError(
+                                f"Refusing to replace directory with symlink: {rel!r}"
+                            )
+                        os.unlink(live_target)
+                    os.symlink(member.linkname, live_target)
                     changed_list.append(rel)
                 elif member.isfile():
                     extracted = tar_obj.extractfile(member)
                     if extracted is None:
                         continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.is_symlink():
-                        os.unlink(target)
-                    with open(target, "wb") as out_f:
-                        shutil.copyfileobj(extracted, out_f)
-                    os.chmod(target, member.mode & 0o777)
+                    live_target = validate_safe_relpath(root_real, rel)
+                    live_target.parent.mkdir(parents=True, exist_ok=True)
+                    live_target = validate_safe_relpath(root_real, rel)
+                    if live_target.is_dir() and not live_target.is_symlink():
+                        raise RuntimeError(
+                            f"Refusing to overwrite directory with file: {rel!r}"
+                        )
+                    fd, tmp_path = tempfile.mkstemp(
+                        prefix=".pi-sync-",
+                        suffix=".tmp",
+                        dir=str(live_target.parent),
+                    )
+                    try:
+                        with os.fdopen(fd, "wb") as out_f:
+                            shutil.copyfileobj(extracted, out_f)
+                        os.chmod(tmp_path, member.mode & 0o777)
+                        os.replace(tmp_path, live_target)
+                    except BaseException:
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp_path)
+                        raise
                     changed_list.append(rel)
 
     return changed_list, deleted_list
 
 
 def sanitize_exec_env(extra_env: Mapping[str, Any] | None) -> dict[str, str]:
-    """Forward only safe non-secret PI_* env variables into sandbox commands."""
+    """Forward only explicitly allowlisted non-secret PI_* env variables into sandbox commands."""
     if not isinstance(extra_env, Mapping):
         return {}
     safe: dict[str, str] = {}
     for k, v in extra_env.items():
-        if not isinstance(k, str) or v is None:
-            continue
-        upper = k.upper()
-        if (
-            k.startswith("PI_")
-            and "KEY" not in upper
-            and "TOKEN" not in upper
-            and "SECRET" not in upper
-        ):
+        if isinstance(k, str) and k in SAFE_EXEC_ENV_KEYS and v is not None:
             safe[k] = str(v)
     return safe
 
