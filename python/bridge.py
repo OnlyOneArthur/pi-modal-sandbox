@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -782,16 +783,31 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
+def _parse_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid numeric value: {value!r}") from exc
+
+
+def _parse_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid integer value: {value!r}") from exc
+
+
 # ---------- Backends ----------
 
 
-class BaseBackend:
+class BaseBackend(ABC):
     workspace_dir: str
     tmp_dir: str
     sandbox_id: str | None
 
+    @abstractmethod
     def start(self, snapshot_image_id: str | None = None) -> str:
-        raise NotImplementedError
+        """Start the backend and return its sandbox ID."""
 
     def get_tunnels(self, ports: list[int]) -> dict[str, str]:
         return {}
@@ -799,6 +815,7 @@ class BaseBackend:
     def resolve_path(self, guest_path: str) -> str:
         return guest_path
 
+    @abstractmethod
     def run_exec(
         self,
         argv: list[str],
@@ -806,8 +823,9 @@ class BaseBackend:
         workdir: str | None = None,
         timeout: int | None = None,
     ) -> tuple[int, bytes, bytes]:
-        raise NotImplementedError
+        """Run a command and collect its output."""
 
+    @abstractmethod
     def exec_bash_stream(
         self,
         req_id: str,
@@ -817,7 +835,7 @@ class BaseBackend:
         extra_env: dict[str, str],
         on_chunk: Callable[[str, bytes], None],
     ) -> tuple[int, bool]:
-        raise NotImplementedError
+        """Stream command output and report timeout status."""
 
     def cancel_exec(self, target_id: str, wait_for_pid: bool = False) -> str:
         safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", target_id)
@@ -828,11 +846,13 @@ class BaseBackend:
         )
         return out.decode("utf-8", errors="replace").strip() or f"rc={rc}"
 
+    @abstractmethod
     def snapshot_and_terminate(self) -> str:
-        raise NotImplementedError
+        """Save a restorable snapshot and stop the backend."""
 
+    @abstractmethod
     def terminate(self) -> None:
-        raise NotImplementedError
+        """Release the sandbox resources."""
 
     def cleanup_snapshot(self, snapshot_image_id: str | None) -> None:
         pass
@@ -853,9 +873,9 @@ class ModalContainerBackend(BaseBackend):
         import modal
 
         app_name = os.environ.get("PI_MODAL_APP", "pi-modal-worker")
-        cpu = float(self.config.get("cpu") or 4)
-        memory = int(self.config.get("memoryMb") or 8192)
-        timeout = int(self.config.get("sandboxTimeoutSec") or 3600)
+        cpu = _parse_float(self.config.get("cpu") or 4)
+        memory = _parse_int(self.config.get("memoryMb") or 8192)
+        timeout = _parse_int(self.config.get("sandboxTimeoutSec") or 3600)
         gpu = self.config.get("gpu") or None
         ports = normalize_ports(self.config.get("ports"))
         resolved_volumes = resolve_volumes(modal, self.config.get("volumes"))
@@ -920,7 +940,7 @@ class ModalContainerBackend(BaseBackend):
         out = to_bytes(proc.stdout.read())
         err = to_bytes(proc.stderr.read())
         rc = proc.wait()
-        return int(rc), out, err
+        return rc, out, err
 
     def exec_bash_stream(
         self,
@@ -946,9 +966,7 @@ class ModalContainerBackend(BaseBackend):
             }
         ).encode("utf-8")
 
-        exec_timeout = (
-            (math.ceil(timeout_sec) + 30) if timeout_sec and timeout_sec > 0 else None
-        )
+        exec_timeout = (math.ceil(timeout_sec) + 30) if timeout_sec and timeout_sec > 0 else None
         exec_kwargs: dict[str, Any] = {"text": False}
         if exec_timeout is not None:
             exec_kwargs["timeout"] = exec_timeout
@@ -972,7 +990,7 @@ class ModalContainerBackend(BaseBackend):
         t_err = threading.Thread(target=pump, args=("stderr", proc.stderr), daemon=True)
         t_out.start()
         t_err.start()
-        rc = int(proc.wait())
+        rc = proc.wait()
         t_out.join(timeout=5.0)
         t_err.join(timeout=5.0)
         timed_out = False
@@ -1057,10 +1075,9 @@ class LocalExecBackend(BaseBackend):
             if not snap_path.is_file():
                 raise RuntimeError(f"Local snapshot missing: {snap_path}")
             with tarfile.open(snap_path, mode="r:gz") as tar:
-                tar.extractall(path=self._root, filter="tar")
-        os.makedirs(self.workspace_dir, exist_ok=True)
-        os.makedirs(self.tmp_dir, exist_ok=True)
-        os.makedirs(self.home_dir, exist_ok=True)
+                tar.extractall(path=self._root, filter="data")
+        for directory in (self.workspace_dir, self.tmp_dir, self.home_dir):
+            Path(directory).mkdir(parents=True, exist_ok=True)
         self._sync_volume_mounts()
         self.sandbox_id = f"local-sb-{os.getpid()}-{instance_num}"
         return self.sandbox_id
@@ -1185,14 +1202,14 @@ class LocalExecBackend(BaseBackend):
         t_err = threading.Thread(target=pump, args=("stderr", proc.stderr), daemon=True)
         t_out.start()
         t_err.start()
-        rc = int(proc.wait())
+        rc = proc.wait()
         t_out.join(timeout=5.0)
         t_err.join(timeout=5.0)
         timed_out = False
         if timedout_file and os.path.isfile(timedout_file):
             timed_out = True
             with contextlib.suppress(OSError):
-                os.unlink(timedout_file)
+                Path(timedout_file).unlink(missing_ok=True)
         return rc, timed_out
 
     def snapshot_and_terminate(self) -> str:
@@ -1201,8 +1218,8 @@ class LocalExecBackend(BaseBackend):
         fd, snap_file = tempfile.mkstemp(prefix="pi-modal-bridge-snap-", suffix=".tar.gz")
         os.close(fd)
         with tarfile.open(snap_file, mode="w:gz") as tar:
-            for item in os.listdir(self._root):
-                tar.add(self._root / item, arcname=item)
+            for item in self._root.iterdir():
+                tar.add(item, arcname=item.name)
         self.terminate()
         return f"snap:{snap_file}"
 
@@ -1210,8 +1227,13 @@ class LocalExecBackend(BaseBackend):
         root = self._root
         self._root = None
         self.sandbox_id = None
-        if root is not None and root.exists():
-            shutil.rmtree(root, ignore_errors=True)
+        if root is not None:
+            try:
+                shutil.rmtree(root)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log(f"warning: could not remove {root}: {exc}")
 
     def cleanup_snapshot(self, snapshot_image_id: str | None) -> None:
         _cleanup_local_snapshot(snapshot_image_id)
@@ -1339,8 +1361,8 @@ class ModalBridge:
                 "event": "state",
                 "state": self.state,
                 "activity": self.activity,
-                "cpu": float(spec_src.get("cpu") or 4),
-                "memoryMb": int(spec_src.get("memoryMb") or 8192),
+                "cpu": _parse_float(spec_src.get("cpu") or 4),
+                "memoryMb": _parse_int(spec_src.get("memoryMb") or 8192),
                 "gpu": spec_src.get("gpu") or None,
                 "ports": list(spec_src.get("ports") or []),
                 "volumes": dict(spec_src.get("volumes") or {}),
@@ -1368,8 +1390,13 @@ class ModalBridge:
     def _cleanup_mock_volumes(self) -> None:
         root = self._mock_volumes_root
         self._mock_volumes_root = None
-        if root is not None and root.exists():
-            shutil.rmtree(root, ignore_errors=True)
+        if root is not None:
+            try:
+                shutil.rmtree(root)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log(f"warning: could not remove {root}: {exc}")
 
     def _make_backend(self) -> BaseBackend:
         cfg = copy.deepcopy(self.config)
@@ -1390,8 +1417,8 @@ class ModalBridge:
             "snapshotImageId": self.snapshot_image_id,
             "seeded": self.seeded,
             "seededEmptyHome": self.seeded_empty_home,
-            "cpu": float(spec_src.get("cpu") or 4),
-            "memoryMb": int(spec_src.get("memoryMb") or 8192),
+            "cpu": _parse_float(spec_src.get("cpu") or 4),
+            "memoryMb": _parse_int(spec_src.get("memoryMb") or 8192),
             "gpu": spec_src.get("gpu") or None,
             "activeOps": self.active_ops,
             "idleTimeoutSec": self.config.get("idleTimeoutSec"),
@@ -1410,17 +1437,17 @@ class ModalBridge:
             if key == "cpu":
                 if val is None or isinstance(val, bool):
                     raise ValueError(f"Invalid cpu value: {val!r}")
-                cpu_val = float(val)
+                cpu_val = _parse_float(val)
                 if not math.isfinite(cpu_val) or cpu_val < CPU_MIN or cpu_val > CPU_MAX:
                     raise ValueError(f"cpu must be between {CPU_MIN} and {CPU_MAX}, got {cpu_val}")
                 validated["cpu"] = cpu_val
             elif key == "memoryMb":
                 if val is None or isinstance(val, bool):
                     raise ValueError(f"Invalid memoryMb value: {val!r}")
-                num = float(val)
+                num = _parse_float(val)
                 if not math.isfinite(num) or not num.is_integer():
                     raise ValueError(f"Invalid memoryMb value: {val!r}")
-                mem_val = int(num)
+                mem_val = _parse_int(num)
                 if mem_val < MEMORY_MB_MIN or mem_val > MEMORY_MB_MAX:
                     raise ValueError(
                         f"memoryMb must be between {MEMORY_MB_MIN} and {MEMORY_MB_MAX}, "
@@ -1432,10 +1459,10 @@ class ModalBridge:
             elif key == "sandboxTimeoutSec":
                 if val is None or isinstance(val, bool):
                     raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
-                num = float(val)
+                num = _parse_float(val)
                 if not math.isfinite(num) or not num.is_integer():
                     raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
-                st_val = int(num)
+                st_val = _parse_int(num)
                 if st_val < SANDBOX_TIMEOUT_MIN or st_val > SANDBOX_TIMEOUT_MAX:
                     raise ValueError(
                         f"sandboxTimeoutSec must be between {SANDBOX_TIMEOUT_MIN} and "
@@ -1445,7 +1472,7 @@ class ModalBridge:
             elif key == "idleTimeoutSec":
                 if val is None or isinstance(val, bool):
                     raise ValueError(f"Invalid idleTimeoutSec value: {val!r}")
-                idle_val = float(val)
+                idle_val = _parse_float(val)
                 if (
                     not math.isfinite(idle_val)
                     or idle_val < IDLE_TIMEOUT_MIN
@@ -1459,10 +1486,10 @@ class ModalBridge:
             elif key == "maxArchiveMb":
                 if val is None or isinstance(val, bool):
                     raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
-                num = float(val)
+                num = _parse_float(val)
                 if not math.isfinite(num) or not num.is_integer():
                     raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
-                max_val = int(num)
+                max_val = _parse_int(num)
                 if max_val < MAX_ARCHIVE_MB_MIN or max_val > MAX_ARCHIVE_MB_MAX:
                     raise ValueError(
                         f"maxArchiveMb must be between {MAX_ARCHIVE_MB_MIN} and "
@@ -1484,7 +1511,7 @@ class ModalBridge:
     def _idle_monitor_loop(self) -> None:
         while not self._shutdown.is_set():
             raw_idle = self.config.get("idleTimeoutSec")
-            idle_sec = 600.0 if raw_idle is None else float(raw_idle)
+            idle_sec = 600.0 if raw_idle is None else _parse_float(raw_idle)
             poll_interval = (
                 10.0
                 if idle_sec <= 0
@@ -1499,7 +1526,7 @@ class ModalBridge:
             if self._shutdown.is_set():
                 break
             raw_idle = self.config.get("idleTimeoutSec")
-            idle_sec = 600.0 if raw_idle is None else float(raw_idle)
+            idle_sec = 600.0 if raw_idle is None else _parse_float(raw_idle)
             if idle_sec <= 0:
                 continue
             should_hibernate = False
@@ -1784,7 +1811,7 @@ class ModalBridge:
 
     def _seed_workspace(self, backend: BaseBackend, unsafe_root: bool) -> str | None:
         sync_dotenv = bool(self.config.get("syncDotEnv", False))
-        max_mb = int(self.config.get("maxArchiveMb") or DEFAULT_MAX_ARCHIVE_MB)
+        max_mb = _parse_int(self.config.get("maxArchiveMb") or DEFAULT_MAX_ARCHIVE_MB)
         warning: str | None = None
 
         with self.sync_lock:
@@ -1828,7 +1855,7 @@ class ModalBridge:
                 "Open pi inside a project directory, or use '/modal full' for an isolated empty cloud /workspace."
             )
         sync_dotenv = bool(self.config.get("syncDotEnv", False))
-        max_mb = int(self.config.get("maxArchiveMb") or DEFAULT_MAX_ARCHIVE_MB)
+        max_mb = _parse_int(self.config.get("maxArchiveMb") or DEFAULT_MAX_ARCHIVE_MB)
 
         with self.sync_lock:
             current = snapshot_host_manifest(self.cwd, sync_dot_env=sync_dotenv)
@@ -1865,7 +1892,7 @@ class ModalBridge:
                 "Open pi inside a project directory before pulling."
             )
         sync_dotenv = bool(self.config.get("syncDotEnv", False))
-        max_mb = int(self.config.get("maxArchiveMb") or DEFAULT_MAX_ARCHIVE_MB)
+        max_mb = _parse_int(self.config.get("maxArchiveMb") or DEFAULT_MAX_ARCHIVE_MB)
 
         with self.sync_lock:
             self._set_activity("pulling delta")
@@ -1884,7 +1911,10 @@ class ModalBridge:
                 raise RuntimeError(
                     f"Failed to pull remote delta: {err.decode('utf-8', errors='replace').strip()}"
                 )
-            data = json.loads(out.decode("utf-8", errors="replace") or "{}")
+            try:
+                data = json.loads(out)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("Invalid remote pull response; delta not acknowledged") from exc
             tar_b64 = data.get("tar_b64") or ""
             deleted_paths = data.get("deleted") or []
             if not tar_b64 and not deleted_paths:
@@ -1943,10 +1973,11 @@ class ModalBridge:
 
         with self._state_cv:
             self._wait_for_settled_locked()
-            cwd_changed = new_cwd is not None and new_cwd != self.cwd.resolve()
-            if cwd_changed:
+            if new_cwd is not None and new_cwd != self.cwd.resolve():
                 if self.active_ops > 0:
-                    raise RuntimeError("Cannot change workspace directory while commands are running")
+                    raise RuntimeError(
+                        "Cannot change workspace directory while commands are running"
+                    )
                 if (
                     self.state != "cold"
                     or self.backend is not None
@@ -2150,7 +2181,7 @@ class ModalBridge:
         guest_cwd = str(params.get("cwd") or params.get("guestCwd") or "/workspace")
         timeout_sec = params.get("timeoutSec")
         if timeout_sec is not None:
-            timeout_sec = float(timeout_sec)
+            timeout_sec = _parse_float(timeout_sec)
         sync_push = (
             bool(params["syncPush"])
             if "syncPush" in params
@@ -2380,7 +2411,8 @@ class ModalBridge:
     def dispatch(self, req: dict[str, Any]) -> None:
         req_id = str(req.get("id") or "")
         op = str(req.get("method") or req.get("op") or "")
-        params = req.get("params") if isinstance(req.get("params"), dict) else req
+        nested = req.get("params")
+        params = nested if isinstance(nested, dict) else req
         try:
             if op == "configure":
                 res = self.handle_configure(params)

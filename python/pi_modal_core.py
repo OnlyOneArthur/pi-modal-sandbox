@@ -266,11 +266,13 @@ def detect_pi_version(
         / "package.json"
     )
     if pkg_json.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
+        try:
             data = json.loads(pkg_json.read_text(encoding="utf-8"))
             ver = str(data.get("version") or "").strip()
             if _is_valid_version_token(ver):
                 return ver
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
 
     return DEFAULT_PI_VERSION
 
@@ -345,15 +347,12 @@ def validate_config_bounds(cfg: Mapping[str, Any]) -> dict[str, Any]:
         val = cfg["memoryMb"]
         if val is None or isinstance(val, bool):
             raise ValueError(f"Invalid memoryMb value: {val!r}")
-        if isinstance(val, float):
-            if not math.isfinite(val) or not val.is_integer():
-                raise ValueError(f"Invalid memoryMb value: {val!r}")
+        if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+            raise ValueError(f"Invalid memoryMb value: {val!r}")
+        try:
             mem_val = int(val)
-        else:
-            try:
-                mem_val = int(val)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"Invalid memoryMb value: {val!r}") from exc
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid memoryMb value: {val!r}") from exc
         if mem_val < MEMORY_MB_MIN or mem_val > MEMORY_MB_MAX:
             raise ValueError(
                 f"memoryMb must be between {MEMORY_MB_MIN} and {MEMORY_MB_MAX}, got {val!r}"
@@ -364,15 +363,12 @@ def validate_config_bounds(cfg: Mapping[str, Any]) -> dict[str, Any]:
         val = cfg["sandboxTimeoutSec"]
         if val is None or isinstance(val, bool):
             raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
-        if isinstance(val, float):
-            if not math.isfinite(val) or not val.is_integer():
-                raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
+        if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+            raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}")
+        try:
             timeout_val = int(val)
-        else:
-            try:
-                timeout_val = int(val)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}") from exc
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid sandboxTimeoutSec value: {val!r}") from exc
         if timeout_val < SANDBOX_TIMEOUT_MIN or timeout_val > SANDBOX_TIMEOUT_MAX:
             raise ValueError(
                 f"sandboxTimeoutSec must be between {SANDBOX_TIMEOUT_MIN} and "
@@ -388,7 +384,11 @@ def validate_config_bounds(cfg: Mapping[str, Any]) -> dict[str, Any]:
             idle_val = float(val)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid idleTimeoutSec value: {val!r}") from exc
-        if not math.isfinite(idle_val) or idle_val < IDLE_TIMEOUT_MIN or idle_val > IDLE_TIMEOUT_MAX:
+        if (
+            not math.isfinite(idle_val)
+            or idle_val < IDLE_TIMEOUT_MIN
+            or idle_val > IDLE_TIMEOUT_MAX
+        ):
             raise ValueError(
                 f"idleTimeoutSec must be between {IDLE_TIMEOUT_MIN} and "
                 f"{IDLE_TIMEOUT_MAX}, got {val!r}"
@@ -399,15 +399,12 @@ def validate_config_bounds(cfg: Mapping[str, Any]) -> dict[str, Any]:
         val = cfg["maxArchiveMb"]
         if val is None or isinstance(val, bool):
             raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
-        if isinstance(val, float):
-            if not math.isfinite(val) or not val.is_integer():
-                raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
+        if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+            raise ValueError(f"Invalid maxArchiveMb value: {val!r}")
+        try:
             archive_val = int(val)
-        else:
-            try:
-                archive_val = int(val)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"Invalid maxArchiveMb value: {val!r}") from exc
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid maxArchiveMb value: {val!r}") from exc
         if archive_val < MAX_ARCHIVE_MB_MIN or archive_val > MAX_ARCHIVE_MB_MAX:
             raise ValueError(
                 f"maxArchiveMb must be between {MAX_ARCHIVE_MB_MIN} and "
@@ -627,7 +624,10 @@ def normalize_ports(ports: Any) -> list[int]:
         if isinstance(raw, bool):
             raise TypeError(f"Invalid port value: {raw!r} (expected integer 1-65535)")
         if isinstance(raw, str) and raw.strip().isdigit():
-            val = int(raw.strip())
+            try:
+                val = int(raw.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid port: {raw!r} (expected integer 1-65535)") from exc
         elif isinstance(raw, int):
             val = raw
         else:
@@ -653,7 +653,9 @@ def validate_mount_path(mount_path: str) -> str:
     if norm == "/workspace" or norm.startswith("/workspace/"):
         raise ValueError(f"Refusing to mount volume inside '/workspace': {mount_path!r}")
     if norm == "/tmp" or norm.startswith("/tmp/pi-"):
-        raise ValueError(f"Refusing to mount volume at reserved '/tmp' or '/tmp/pi-*' path: {mount_path!r}")
+        raise ValueError(
+            f"Refusing to mount volume at reserved '/tmp' or '/tmp/pi-*' path: {mount_path!r}"
+        )
     return norm
 
 
@@ -828,7 +830,8 @@ def resolve_pi_cloud_config(
             env=env_map,
         )
 
-    raw_providers = models.get("providers") if isinstance(models.get("providers"), dict) else {}
+    providers = models.get("providers")
+    raw_providers = providers if isinstance(providers, dict) else {}
     remote_providers: dict[str, Any] = {}
     skipped_local: list[str] = []
     for name, cfg in raw_providers.items():
@@ -904,8 +907,10 @@ def resolve_pi_cloud_config(
 
         if not provider and available_providers:
             provider = available_providers[0]
-            model = env_model or wm_model or (
-                _default_model_for_provider(provider, settings, remote_providers) or ""
+            model = (
+                env_model
+                or wm_model
+                or (_default_model_for_provider(provider, settings, remote_providers) or "")
             )
             if fallback_warning:
                 fallback_warning += f"selected cloud provider '{provider}'."
@@ -1219,7 +1224,9 @@ def build_workspace_tar_gz(
     return build_tar_gz_for_files(cwd, rel_files, max_mb=max_mb)
 
 
-def _record_ancestor_dirs(norm_posix: str, archive_dirs: set[str], include_self: bool = False) -> None:
+def _record_ancestor_dirs(
+    norm_posix: str, archive_dirs: set[str], include_self: bool = False
+) -> None:
     parts = PurePosixPath(norm_posix).parts
     limit = len(parts) if include_self else len(parts) - 1
     for idx in range(1, limit + 1):
@@ -1351,26 +1358,20 @@ def apply_sync_back(
                     seen_symlinks.add(norm)
                     archive_symlinks.add(norm)
                 elif not member.isfile():
-                    raise RuntimeError(
-                        f"Unsupported tar entry type in sync archive: {rel!r}"
-                    )
+                    raise RuntimeError(f"Unsupported tar entry type in sync archive: {rel!r}")
                 parsed_entries.append((rel, norm, member, target))
 
             for rel, norm, member, target in parsed_entries:
                 parts = PurePosixPath(norm).parts
                 for idx in range(1, len(parts)):
                     if "/".join(parts[:idx]) in archive_symlinks:
-                        raise RuntimeError(
-                            f"Sync archive path traverses symlink member: {rel!r}"
-                        )
+                        raise RuntimeError(f"Sync archive path traverses symlink member: {rel!r}")
                 if member.issym():
                     if norm in archive_dirs:
                         raise RuntimeError(
                             f"Sync archive symlink collides with directory path: {rel!r}"
                         )
-                    _validate_symlink_target(
-                        root_real, target, rel, member.linkname, archive_dirs
-                    )
+                    _validate_symlink_target(root_real, target, rel, member.linkname, archive_dirs)
                 validated_members.append((rel, member))
 
         for rel in validated_deletes:
@@ -1378,7 +1379,7 @@ def apply_sync_back(
             if os.path.lexists(live_target) and not (
                 live_target.is_dir() and not live_target.is_symlink()
             ):
-                os.unlink(live_target)
+                live_target.unlink()
                 deleted_list.append(rel)
 
         if tar_obj is not None:
@@ -1398,7 +1399,7 @@ def apply_sync_back(
                             raise RuntimeError(
                                 f"Refusing to replace directory with symlink: {rel!r}"
                             )
-                        os.unlink(live_target)
+                        live_target.unlink()
                     os.symlink(member.linkname, live_target)
                     changed_list.append(rel)
                 elif member.isfile():
@@ -1409,9 +1410,7 @@ def apply_sync_back(
                     live_target.parent.mkdir(parents=True, exist_ok=True)
                     live_target = validate_safe_relpath(root_real, rel)
                     if live_target.is_dir() and not live_target.is_symlink():
-                        raise RuntimeError(
-                            f"Refusing to overwrite directory with file: {rel!r}"
-                        )
+                        raise RuntimeError(f"Refusing to overwrite directory with file: {rel!r}")
                     fd, tmp_path = tempfile.mkstemp(
                         prefix=".pi-sync-",
                         suffix=".tmp",
