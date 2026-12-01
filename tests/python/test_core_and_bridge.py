@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -17,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import bridge as bridge_mod
 import pytest
 from pi_modal_core import (
     ImageSpec,
@@ -131,6 +133,17 @@ class BridgeProcess:
         with self._lock:
             self._responses.pop(req_id, None)
         return resp
+
+    def output_text(self, req_id: str) -> str:
+        with self._lock:
+            events = list(self.output_events.get(req_id, []))
+        parts: list[str] = []
+        for ev in events:
+            if ev.get("dataB64") is not None:
+                parts.append(base64.b64decode(ev["dataB64"]).decode("utf-8", errors="replace"))
+            elif ev.get("data") is not None:
+                parts.append(str(ev["data"]))
+        return "".join(parts)
 
     def wait_for_state(self, state: str, timeout: float = 8.0) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
@@ -314,14 +327,28 @@ def test_project_modal_json_trust_boundary(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    cfg = load_project_modal_config(project)
+    supports_trust = "trusted_project" in inspect.signature(load_project_modal_config).parameters
+    if supports_trust:
+        untrusted_cfg = load_project_modal_config(project)
+        assert "allowHomeDirSync" not in untrusted_cfg
+        assert "syncDotEnv" not in untrusted_cfg
+        assert "cpu" not in untrusted_cfg
+        assert "gpu" not in untrusted_cfg
+        assert "workerModel" not in untrusted_cfg
+
+        cfg = load_project_modal_config(project, trusted_project=True)
+    else:
+        cfg = load_project_modal_config(project)
     assert "allowHomeDirSync" not in cfg
     assert "syncDotEnv" not in cfg
     assert cfg["cpu"] == 8
     assert cfg["gpu"] == "L4"
     assert cfg["workerModel"] == "anthropic/claude-sonnet-4-5"
 
-    cfg2, warnings = load_project_modal_config_with_warnings(project)
+    if supports_trust:
+        cfg2, warnings = load_project_modal_config_with_warnings(project, trusted_project=True)
+    else:
+        cfg2, warnings = load_project_modal_config_with_warnings(project)
     assert "allowHomeDirSync" not in cfg2
     assert "syncDotEnv" not in cfg2
     assert len(warnings) == 2
@@ -329,8 +356,11 @@ def test_project_modal_json_trust_boundary(tmp_path: Path) -> None:
     # Global config CAN set syncDotEnv, while project config cannot escalate it.
     agent_dir = tmp_path / "agent"
     agent_dir.mkdir()
+    global_cfg: dict[str, Any] = {"syncDotEnv": False, "allowHomeDirSync": False, "cpu": 2}
+    if supports_trust:
+        global_cfg["trustedProjects"] = [str(project.resolve())]
     (agent_dir / "modal-backend.json").write_text(
-        json.dumps({"syncDotEnv": False, "allowHomeDirSync": False, "cpu": 2}),
+        json.dumps(global_cfg),
         encoding="utf-8",
     )
     runtime_cfg = resolve_worker_runtime_config(project, agent_dir)
@@ -497,12 +527,17 @@ def test_resolve_pi_cloud_config_filters_loopback_and_honors_precedence(tmp_path
     assert "local-proxy" not in cfg["available_providers"]
     assert "local-proxy" not in cfg["remote_models"].get("providers", {})
 
-    # 2. Project .pi/modal.json workerModel overrides fallback selection.
+    # 2. Project .pi/modal.json workerModel overrides fallback selection (when trusted).
     (project / ".pi" / "modal.json").write_text(
         json.dumps({"workerModel": "cloud-acme/acme-coder-2"}),
         encoding="utf-8",
     )
-    cfg_proj = resolve_pi_cloud_config(cwd=project, agent_dir=agent_dir, env={})
+    if "trusted_project" in inspect.signature(resolve_pi_cloud_config).parameters:
+        cfg_proj = resolve_pi_cloud_config(
+            cwd=project, agent_dir=agent_dir, env={}, trusted_project=True
+        )
+    else:
+        cfg_proj = resolve_pi_cloud_config(cwd=project, agent_dir=agent_dir, env={})
     assert cfg_proj["provider"] == "cloud-acme"
     assert cfg_proj["model"] == "acme-coder-2"
 
@@ -650,7 +685,7 @@ def test_bridge_delta_sync_and_dotenv_isolation(bridge: BridgeProcess, tmp_path:
     resp2 = q.get(timeout=10.0)
     assert resp2["ok"] is True
     assert resp2["result"]["pushedChanges"] == 1
-    streamed = "".join(ev.get("data", "") for ev in bridge.output_events.get(req_id, []))
+    streamed = bridge.output_text(req_id)
     assert "v2-from-host" in streamed
 
 
@@ -749,7 +784,7 @@ def test_bridge_cancel_sigterm_under_2s(bridge: BridgeProcess, tmp_path: Path) -
     # Wait briefly until "started" appears on stdout so sleep is definitely running.
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
-        if any("started" in ev.get("data", "") for ev in bridge.output_events.get(req_id, [])):
+        if "started" in bridge.output_text(req_id):
             break
         time.sleep(0.02)
 
@@ -796,7 +831,7 @@ def test_bridge_auto_hibernate_and_resume(bridge: BridgeProcess, tmp_path: Path)
     res2 = q.get(timeout=10.0)
     assert res2["ok"] is True
     assert res2["result"]["exitCode"] == 0
-    out = "".join(ev.get("data", "") for ev in bridge.output_events.get(req_id, []))
+    out = bridge.output_text(req_id)
     assert "persisted-data" in out
 
 
@@ -873,7 +908,7 @@ def test_bridge_reconfigure_hotswap_scale_gpu_tunnels_volumes(
     )
     r2 = q.get(timeout=10.0)
     assert r2["ok"] is True
-    out = "".join(ev.get("data", "") for ev in bridge.output_events.get(req_id, []))
+    out = bridge.output_text(req_id)
     assert "ws-persisted" in out
     assert "vol-persisted" in out
 
@@ -960,3 +995,706 @@ def test_build_workspace_tar_gz_excludes_secrets_and_git(tmp_path: Path) -> None
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
         names = set(tar.getnames())
     assert names == {"app.py", ".env.example"}
+
+
+# ---------- Audit hardening tests (bridge) ----------
+
+
+def _make_inproc_bridge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[bridge_mod.ModalBridge, list[dict[str, Any]]]:
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("PI_MODAL_BACKEND", "local-exec")
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    emitted: list[dict[str, Any]] = []
+    br = bridge_mod.ModalBridge()
+    br.emit = emitted.append  # type: ignore[method-assign]
+    return br, emitted
+
+
+def test_two_phase_pull_preserves_remote_diff_on_host_apply_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = tmp_path / "two-phase-proj"
+    ws.mkdir()
+    (ws / "seed.txt").write_text("initial\n", encoding="utf-8")
+
+    br, _emitted = _make_inproc_bridge(monkeypatch, tmp_path)
+    try:
+        br.handle_configure({"cwd": str(ws), "mode": "bash", "idleTimeoutSec": 60})
+        res = br.handle_exec_bash(
+            "exec-1",
+            {
+                "command": "echo remote-edit > /workspace/remote_only.txt",
+                "cwd": "/workspace",
+                "syncPush": True,
+                "syncPull": False,
+            },
+        )
+        assert res["exitCode"] == 0
+        assert not (ws / "remote_only.txt").exists()
+
+        # Phase 1 succeeds remotely, host apply_sync_back fails -> remote HEAD must NOT commit.
+        real_apply = bridge_mod.apply_sync_back
+
+        def _boom(*_args: Any, **_kwargs: Any) -> tuple[list[str], list[str]]:
+            raise RuntimeError("simulated host apply failure")
+
+        monkeypatch.setattr(bridge_mod, "apply_sync_back", _boom)
+        with pytest.raises(RuntimeError, match="simulated host apply failure"):
+            br.handle_sync_pull({})
+
+        assert not (ws / "remote_only.txt").exists()
+        assert br.backend is not None
+        rc, out, err = br.backend.run_exec(
+            [
+                "git",
+                f"--git-dir={br.backend.tmp_dir}/pi-sync-git",
+                f"--work-tree={br.backend.workspace_dir}",
+                "status",
+                "--porcelain",
+            ]
+        )
+        assert rc == 0, err.decode("utf-8", errors="replace")
+        assert "remote_only.txt" in out.decode("utf-8", errors="replace")
+
+        # Restore apply_sync_back -> retry sync_pull retrieves the uncommitted diff and commits it.
+        monkeypatch.setattr(bridge_mod, "apply_sync_back", real_apply)
+        pulled = br.handle_sync_pull({})
+        assert pulled["pulled"] >= 1
+        assert (ws / "remote_only.txt").read_text(encoding="utf-8").strip() == "remote-edit"
+
+        # Subsequent pull sees clean remote HEAD (phase 2 commit landed).
+        pulled_again = br.handle_sync_pull({})
+        assert pulled_again["pulledChanges"] == 0
+    finally:
+        br.shutdown()
+
+
+def test_pull_remote_delta_enforces_max_archive_mb_and_excludes_walk_dirs(
+    bridge: BridgeProcess, tmp_path: Path
+) -> None:
+    ws = tmp_path / "exclude-and-cap-proj"
+    ws.mkdir()
+    # Minimal .gitignore that intentionally does NOT mention node_modules or .venv.
+    (ws / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (ws / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    assert (
+        bridge.call(
+            "configure",
+            {"cwd": str(ws), "mode": "bash", "idleTimeoutSec": 60, "maxArchiveMb": 1},
+        )["ok"]
+        is True
+    )
+
+    # Even with a minimal .gitignore, EXCLUDED_WALK_DIRS (node_modules/.venv) must not be pulled.
+    res = bridge.call(
+        "exec_bash",
+        {
+            "command": (
+                "mkdir -p /workspace/node_modules/pkg /workspace/.venv/lib && "
+                "echo junk > /workspace/node_modules/pkg/index.js && "
+                "echo venvjunk > /workspace/.venv/lib/x.py && "
+                "echo kept > /workspace/real_output.txt"
+            ),
+            "cwd": "/workspace",
+            "syncPush": True,
+            "syncPull": True,
+        },
+    )
+    assert res["ok"] is True
+    assert (ws / "real_output.txt").read_text(encoding="utf-8").strip() == "kept"
+    assert not (ws / "node_modules").exists()
+    assert not (ws / ".venv").exists()
+
+    # Create a 2 MiB incompressible file remotely -> pull fails cleanly on maxArchiveMb=1.
+    big_res = bridge.call(
+        "exec_bash",
+        {
+            "command": (
+                "python3 -c 'import os; "
+                "open(\"/workspace/big.bin\", \"wb\").write(os.urandom(2 * 1024 * 1024))'"
+            ),
+            "cwd": "/workspace",
+            "syncPush": False,
+            "syncPull": False,
+        },
+    )
+    assert big_res["ok"] is True
+
+    pull_fail = bridge.call("sync_pull", {})
+    assert pull_fail["ok"] is False
+    assert "maxArchiveMb" in pull_fail["error"]
+    assert not (ws / "big.bin").exists()
+
+
+def test_concurrent_synced_exec_bash_serialized_without_interleaving(
+    bridge: BridgeProcess, tmp_path: Path
+) -> None:
+    ws = tmp_path / "concurrent-sync-proj"
+    ws.mkdir()
+    (ws / "shared.txt").write_text("initial\n", encoding="utf-8")
+
+    assert bridge.call("configure", {"cwd": str(ws), "mode": "bash", "idleTimeoutSec": 60})["ok"]
+    # Pre-warm sandbox so both calls race directly on exec_bash.
+    assert bridge.call("exec_bash", {"command": "true", "cwd": "/workspace"})["ok"]
+
+    # Call 1 writes an intermediate partial state, sleeps, then writes final state.
+    # Call 2 starts shortly after and inspects /workspace/shared.txt; if serialized, Call 2
+    # must NEVER observe or pull "PARTIAL_WIP".
+    req1, q1 = bridge.send(
+        "exec_bash",
+        {
+            "command": (
+                "echo PARTIAL_WIP > /workspace/shared.txt && "
+                "sleep 0.35 && "
+                "echo FINAL_V1 > /workspace/shared.txt"
+            ),
+            "cwd": "/workspace",
+            "syncPush": True,
+            "syncPull": True,
+        },
+    )
+    time.sleep(0.05)
+    req2, q2 = bridge.send(
+        "exec_bash",
+        {
+            "command": "cat /workspace/shared.txt && echo CALL2_OK > /workspace/call2.txt",
+            "cwd": "/workspace",
+            "syncPush": True,
+            "syncPull": True,
+        },
+    )
+
+    resp1 = q1.get(timeout=15.0)
+    resp2 = q2.get(timeout=15.0)
+    assert resp1["ok"] is True
+    assert resp2["ok"] is True
+    assert resp1["result"]["exitCode"] == 0
+    assert resp2["result"]["exitCode"] == 0
+
+    call2_stdout = bridge.output_text(req2)
+    assert "PARTIAL_WIP" not in call2_stdout
+    assert "FINAL_V1" in call2_stdout
+    assert (ws / "shared.txt").read_text(encoding="utf-8").strip() == "FINAL_V1"
+    assert (ws / "call2.txt").read_text(encoding="utf-8").strip() == "CALL2_OK"
+    assert req1 != req2
+
+
+def test_reconfigure_failure_rolls_back_config_and_next_exec_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = tmp_path / "reconf-rollback-proj"
+    ws.mkdir()
+    (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
+
+    br, _emitted = _make_inproc_bridge(monkeypatch, tmp_path)
+    try:
+        br.handle_configure(
+            {"cwd": str(ws), "mode": "full", "cpu": 2, "memoryMb": 2048, "idleTimeoutSec": 60}
+        )
+        r1 = br.handle_exec_bash(
+            "exec-init",
+            {"command": "echo kept-across-rollback > /workspace/kept.txt", "cwd": "/workspace"},
+        )
+        assert r1["exitCode"] == 0
+        assert br.state == "running"
+
+        # Case 1: snapshot_and_terminate fails -> rolls back config and keeps running sandbox.
+        assert br.backend is not None
+        orig_snap = br.backend.snapshot_and_terminate
+
+        def _snap_fail() -> str:
+            raise RuntimeError("snapshot api timeout")
+
+        monkeypatch.setattr(br.backend, "snapshot_and_terminate", _snap_fail)
+        with pytest.raises(RuntimeError, match="snapshot api timeout"):
+            br.handle_reconfigure({"cpu": 8, "gpu": "H1000"})
+        assert br.config["cpu"] == 2.0
+        assert br.config["gpu"] is None
+        assert br.state == "running"
+        monkeypatch.setattr(br.backend, "snapshot_and_terminate", orig_snap)
+
+        # Case 2: new backend.start() fails on bad GPU -> rolls back config cleanly and
+        # the subsequent exec_bash boots from snapshot with rolled-back valid config.
+        orig_start = bridge_mod.LocalExecBackend.start
+
+        def _fail_bad_gpu(
+            self: bridge_mod.LocalExecBackend, snapshot_image_id: str | None = None
+        ) -> str:
+            if self.config.get("gpu") == "H1000":
+                raise RuntimeError("unknown GPU spec H1000")
+            return orig_start(self, snapshot_image_id=snapshot_image_id)
+
+        monkeypatch.setattr(bridge_mod.LocalExecBackend, "start", _fail_bad_gpu)
+        with pytest.raises(RuntimeError, match="unknown GPU spec H1000"):
+            br.handle_reconfigure({"cpu": 8, "gpu": "H1000"})
+
+        assert br.config["cpu"] == 2.0
+        assert br.config["gpu"] is None
+        assert br.state == "hibernated"
+
+        # Next exec_bash succeeds cleanly using rolled-back config and preserved snapshot.
+        chunks: list[bytes] = []
+        orig_emit = br.emit
+
+        def _capture(ev: dict[str, Any]) -> None:
+            orig_emit(ev)
+            if ev.get("event") == "output" and ev.get("dataB64"):
+                chunks.append(base64.b64decode(ev["dataB64"]))
+
+        br.emit = _capture  # type: ignore[method-assign]
+        r2 = br.handle_exec_bash(
+            "exec-after-rollback",
+            {"command": "cat /workspace/kept.txt", "cwd": "/workspace"},
+        )
+        assert r2["exitCode"] == 0
+        assert b"kept-across-rollback" in b"".join(chunks)
+        assert br.state == "running"
+        assert br.handle_status({})["cpu"] == 2.0
+        assert br.handle_status({})["gpu"] is None
+    finally:
+        br.shutdown()
+
+
+def test_reconfigure_image_change_on_running_sandbox_rejected_cleanly(
+    bridge: BridgeProcess, tmp_path: Path
+) -> None:
+    ws = tmp_path / "img-reconf-proj"
+    ws.mkdir()
+    assert bridge.call("configure", {"cwd": str(ws), "mode": "full", "idleTimeoutSec": 60})["ok"]
+    boot = bridge.call(
+        "exec_bash",
+        {"command": "echo still-alive > /workspace/alive.txt", "cwd": "/workspace"},
+    )
+    assert boot["ok"] is True
+    before = bridge.call("status", {})["result"]
+    assert before["state"] == "running"
+    sb_id = before["sandboxId"]
+
+    rec = bridge.call("reconfigure", {"image": {"pip": ["numpy"]}})
+    assert rec["ok"] is False
+    assert "Image changes cannot be hot-swapped" in rec["error"]
+
+    # Running sandbox must be untouched and still usable.
+    after = bridge.call("status", {})["result"]
+    assert after["state"] == "running"
+    assert after["sandboxId"] == sb_id
+
+    req_id, q = bridge.send(
+        "exec_bash", {"command": "cat /workspace/alive.txt", "cwd": "/workspace"}
+    )
+    check = q.get(timeout=10.0)
+    assert check["ok"] is True
+    assert "still-alive" in bridge.output_text(req_id)
+
+    # Once stopped, changing image succeeds.
+    assert bridge.call("stop", {})["ok"] is True
+    rec_cold = bridge.call("reconfigure", {"image": {"pip": ["numpy"]}})
+    assert rec_cold["ok"] is True
+    assert rec_cold["result"]["hotSwapped"] is False
+
+
+def test_bridge_fs_ops_ls_entry_types_stat_find_and_read_cap(
+    bridge: BridgeProcess, tmp_path: Path
+) -> None:
+    ws = tmp_path / "fs-hardened-proj"
+    ws.mkdir()
+    (ws / "src").mkdir()
+    (ws / "src" / "app.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    (ws / "src" / "nested").mkdir()
+    (ws / "src" / "nested" / "util.ts").write_text("export const u = 2;\n", encoding="utf-8")
+    (ws / "regular.txt").write_text("hello\n", encoding="utf-8")
+    (ws / "link.txt").symlink_to("regular.txt")
+    (ws / "multi.txt").write_text(
+        "".join(f"line{i}\n" for i in range(1, 11)),
+        encoding="utf-8",
+    )
+    (ws / "sized.bin").write_bytes(b"x" * 2048)
+
+    assert bridge.call("configure", {"cwd": str(ws), "mode": "full", "idleTimeoutSec": 60})["ok"]
+
+    # ls returns entryTypes in one RPC
+    ls_res = bridge.call("fs_op", {"op": "ls", "path": "/workspace"})
+    assert ls_res["ok"] is True
+    entry_types = ls_res["result"]["entryTypes"]
+    assert entry_types["src"] == "dir"
+    assert entry_types["regular.txt"] == "file"
+    assert entry_types["link.txt"] == "symlink"
+
+    # stat returns lightweight exists/isDirectory
+    st_dir = bridge.call("fs_op", {"op": "stat", "path": "/workspace/src"})
+    assert st_dir["ok"] is True
+    assert st_dir["result"] == {"exists": True, "isDirectory": True}
+
+    st_file = bridge.call("fs_op", {"op": "stat", "path": "/workspace/regular.txt"})
+    assert st_file["ok"] is True
+    assert st_file["result"] == {"exists": True, "isDirectory": False}
+
+    st_missing = bridge.call("fs_op", {"op": "stat", "path": "/workspace/does-not-exist"})
+    assert st_missing["ok"] is True
+    assert st_missing["result"] == {"exists": False, "isDirectory": False}
+
+    # find matches path patterns like "src/**/*.ts" and honors ignore
+    find_ts = bridge.call(
+        "fs_op",
+        {"op": "find", "searchPath": "/workspace", "pattern": "src/**/*.ts"},
+    )
+    assert find_ts["ok"] is True
+    assert "src/app.ts" in find_ts["result"]["results"]
+    assert "src/nested/util.ts" in find_ts["result"]["results"]
+
+    find_ignored = bridge.call(
+        "fs_op",
+        {
+            "op": "find",
+            "searchPath": "/workspace",
+            "pattern": "src/**/*.ts",
+            "ignore": ["**/nested/**"],
+        },
+    )
+    assert find_ignored["ok"] is True
+    assert "src/app.ts" in find_ignored["result"]["results"]
+    assert "src/nested/util.ts" not in find_ignored["result"]["results"]
+
+    # find safely neutralizes CLI flag injection patterns (e.g. "--exec=...")
+    inj = bridge.call(
+        "fs_op",
+        {
+            "op": "find",
+            "searchPath": "/workspace",
+            "pattern": "--exec=touch /workspace/pwned",
+        },
+    )
+    assert inj["ok"] is True
+    assert inj["result"]["results"] == []
+    pwn_stat = bridge.call("fs_op", {"op": "stat", "path": "/workspace/pwned"})
+    assert pwn_stat["ok"] is True
+    assert pwn_stat["result"]["exists"] is False
+
+    # read enforces maxBytes cap
+    read_too_big = bridge.call(
+        "fs_op",
+        {"op": "read", "path": "/workspace/sized.bin", "maxBytes": 100},
+    )
+    assert read_too_big["ok"] is False
+    assert "maxBytes" in read_too_big["error"]
+
+    # read supports 1-indexed offset/limit line streaming
+    read_slice = bridge.call(
+        "fs_op",
+        {"op": "read", "path": "/workspace/multi.txt", "offset": 3, "limit": 2},
+    )
+    assert read_slice["ok"] is True
+    assert base64.b64decode(read_slice["result"]["contentB64"]) == b"line3\nline4\n"
+    assert read_slice["result"]["linesRead"] == 2
+    assert read_slice["result"]["truncated"] is True
+
+
+def test_fs_op_stat_avoids_listdir_and_find_os_walk_fallback(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.ts").write_text("1\n", encoding="utf-8")
+    (tmp_path / "src" / "sub").mkdir()
+    (tmp_path / "src" / "sub" / "b.ts").write_text("2\n", encoding="utf-8")
+    (tmp_path / "src" / "ignored").mkdir()
+    (tmp_path / "src" / "ignored" / "c.ts").write_text("3\n", encoding="utf-8")
+
+    # Verify op == "stat" never invokes os.listdir or os.scandir.
+    stat_harness = (
+        "import os\n"
+        "def _forbid(*a, **k): raise AssertionError('listdir/scandir must not be called')\n"
+        "os.listdir = _forbid\n"
+        "os.scandir = _forbid\n"
+        + bridge_mod.REMOTE_FS_OP_PY
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", stat_harness],
+        input=json.dumps({"op": "stat", "path": str(tmp_path / "src")}).encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    resp = json.loads(proc.stdout.decode("utf-8"))
+    assert resp == {"ok": True, "data": {"exists": True, "isDirectory": True}}
+
+    # Verify op == "find" os.walk fallback matches "src/**/*.ts", honors ignore, and resists flags.
+    walk_harness = (
+        "import shutil\n"
+        "shutil.which = lambda _name: None\n"
+        + bridge_mod.REMOTE_FS_OP_PY
+    )
+    proc_walk = subprocess.run(
+        [sys.executable, "-c", walk_harness],
+        input=json.dumps(
+            {
+                "op": "find",
+                "searchPath": str(tmp_path),
+                "pattern": "src/**/*.ts",
+                "ignore": ["**/ignored/**"],
+            }
+        ).encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    walk_resp = json.loads(proc_walk.stdout.decode("utf-8"))
+    assert walk_resp["ok"] is True
+    assert set(walk_resp["data"]["results"]) == {"src/a.ts", "src/sub/b.ts"}
+
+    # Verify op == "find" rg branch honors file-level and nested-path ignore (positive glob first).
+    rg_harness = (
+        "import shutil\n"
+        "_orig_which = shutil.which\n"
+        "shutil.which = lambda name: None if name in ('fd', 'fdfind') else _orig_which(name)\n"
+        + bridge_mod.REMOTE_FS_OP_PY
+    )
+    proc_rg = subprocess.run(
+        [sys.executable, "-c", rg_harness],
+        input=json.dumps(
+            {
+                "op": "find",
+                "searchPath": str(tmp_path),
+                "pattern": "**/*.ts",
+                "ignore": ["b.ts", "src/ignored/*.ts"],
+            }
+        ).encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    rg_resp = json.loads(proc_rg.stdout.decode("utf-8"))
+    assert rg_resp["ok"] is True
+    assert set(rg_resp["data"]["results"]) == {"src/a.ts"}
+
+
+def test_exec_bash_timed_out_vs_exit_124_and_data_b64_only(
+    bridge: BridgeProcess, tmp_path: Path
+) -> None:
+    ws = tmp_path / "timeout-proj"
+    ws.mkdir()
+    assert bridge.call("configure", {"cwd": str(ws), "mode": "full", "idleTimeoutSec": 60})["ok"]
+
+    # Explicit exit 124 must report timedOut=False.
+    ex124 = bridge.call("exec_bash", {"command": "exit 124", "cwd": "/workspace"})
+    assert ex124["ok"] is True
+    assert ex124["result"]["exitCode"] == 124
+    assert ex124["result"]["timedOut"] is False
+
+    # Actual timeout must report exitCode=124 and timedOut=True.
+    to_res = bridge.call(
+        "exec_bash",
+        {"command": "sleep 5", "cwd": "/workspace", "timeoutSec": 0.3},
+    )
+    assert to_res["ok"] is True
+    assert to_res["result"]["exitCode"] == 124
+    assert to_res["result"]["timedOut"] is True
+
+    # Output events emit dataB64 only (no redundant "data" field).
+    req_id, q = bridge.send(
+        "exec_bash",
+        {"command": "echo b64-only-check", "cwd": "/workspace"},
+    )
+    resp = q.get(timeout=10.0)
+    assert resp["ok"] is True
+    assert resp["result"]["timedOut"] is False
+    events = bridge.output_events.get(req_id, [])
+    assert len(events) >= 1
+    assert all("dataB64" in ev and "data" not in ev for ev in events)
+    assert "b64-only-check" in bridge.output_text(req_id)
+
+
+def test_config_bounds_running_configure_guards_stop_and_error_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    ws1.mkdir()
+    ws2.mkdir()
+
+    br, emitted = _make_inproc_bridge(monkeypatch, tmp_path)
+    try:
+        # Bounds validation matches schema/modal.schema.json
+        for bad_patch in (
+            {"cpu": 0},
+            {"cpu": 65},
+            {"memoryMb": 64},
+            {"memoryMb": 400000},
+            {"memoryMb": 1024.5},
+            {"sandboxTimeoutSec": 30},
+            {"sandboxTimeoutSec": 90000},
+            {"sandboxTimeoutSec": 120.5},
+            {"idleTimeoutSec": -1},
+            {"idleTimeoutSec": 90000},
+            {"maxArchiveMb": 0},
+            {"maxArchiveMb": 4096},
+            {"maxArchiveMb": 10.5},
+        ):
+            with pytest.raises(ValueError):
+                br.handle_configure(bad_patch)
+
+        # Boundary values accepted
+        ok_cfg = br.handle_configure(
+            {
+                "cwd": str(ws1),
+                "mode": "full",
+                "cpu": 0.125,
+                "memoryMb": 128,
+                "sandboxTimeoutSec": 60,
+                "idleTimeoutSec": 0,
+                "maxArchiveMb": 2048,
+            }
+        )
+        assert ok_cfg["cpu"] == 0.125
+        assert ok_cfg["memoryMb"] == 128
+        assert ok_cfg["idleTimeoutSec"] == 0.0
+
+        # Boot sandbox with cpu=0.125, memoryMb=128
+        assert br.handle_exec_bash("boot", {"command": "true", "cwd": "/workspace"})["exitCode"] == 0
+        emitted.clear()
+
+        # Changing specs via configure while running must NOT emit unapplied specs as running.
+        st_after_cfg = br.handle_configure(
+            {
+                "cpu": 8,
+                "memoryMb": 16384,
+                "gpu": "H100",
+                "ports": [8765],
+                "volumes": {"/cache/x": "vol-x"},
+            }
+        )
+        assert st_after_cfg["cpu"] == 0.125
+        assert st_after_cfg["memoryMb"] == 128
+        assert st_after_cfg["gpu"] is None
+        assert st_after_cfg["ports"] == []
+        assert st_after_cfg["volumes"] == {}
+        assert br.handle_tunnel_list({}) == {"ports": [], "tunnels": {}}
+        assert emitted == []
+
+        # Push failure skips _pull_remote_delta cleanly.
+        pull_calls: list[int] = []
+        orig_push = br._push_host_delta
+        orig_pull = br._pull_remote_delta
+        monkeypatch.setattr(
+            br,
+            "_push_host_delta",
+            lambda _b: (_ for _ in ()).throw(RuntimeError("push failed")),
+        )
+        monkeypatch.setattr(br, "_pull_remote_delta", lambda _b: (pull_calls.append(1) or (0, 0)))
+        with pytest.raises(RuntimeError, match="push failed"):
+            br.handle_exec_bash(
+                "push-fail",
+                {"command": "true", "cwd": "/workspace", "syncPush": True, "syncPull": True},
+            )
+        assert pull_calls == []
+
+        # Pull failure after exec error must NOT mask the primary exec exception.
+        monkeypatch.setattr(br, "_push_host_delta", orig_push)
+        assert br.backend is not None
+        orig_exec_stream = br.backend.exec_bash_stream
+        monkeypatch.setattr(
+            br.backend,
+            "exec_bash_stream",
+            lambda **_k: (_ for _ in ()).throw(RuntimeError("primary exec crash")),
+        )
+        monkeypatch.setattr(
+            br,
+            "_pull_remote_delta",
+            lambda _b: (_ for _ in ()).throw(RuntimeError("secondary pull crash")),
+        )
+        with pytest.raises(RuntimeError, match="primary exec crash"):
+            br.handle_exec_bash(
+                "exec-crash",
+                {"command": "true", "cwd": "/workspace", "syncPush": False, "syncPull": True},
+            )
+        monkeypatch.setattr(br.backend, "exec_bash_stream", orig_exec_stream)
+        monkeypatch.setattr(br, "_pull_remote_delta", orig_pull)
+
+        # While a command is running: configure(cwd=...) fails, stop(force=False) fails,
+        # and stop(force=True) cancels active exec and stops cleanly.
+        started = threading.Event()
+        exec_done: dict[str, Any] = {}
+
+        def _capture_start(ev: dict[str, Any]) -> None:
+            if (
+                ev.get("event") == "output"
+                and ev.get("dataB64")
+                and b"RUNNING" in base64.b64decode(ev["dataB64"])
+            ):
+                started.set()
+
+        br.emit = _capture_start  # type: ignore[method-assign]
+
+        def _run_slow() -> None:
+            exec_done["res"] = br.handle_exec_bash(
+                "slow-op",
+                {"command": "echo RUNNING; sleep 20", "cwd": "/workspace"},
+            )
+
+        t = threading.Thread(target=_run_slow)
+        t.start()
+        assert started.wait(timeout=5.0)
+
+        with pytest.raises(RuntimeError, match="Cannot change workspace directory"):
+            br.handle_configure({"cwd": str(ws2)})
+
+        with pytest.raises(RuntimeError, match="Cannot stop sandbox while commands are running"):
+            br.handle_stop({"force": False})
+
+        stop_res = br.handle_stop({"force": True})
+        assert stop_res["state"] == "cold"
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+        # Status remains non-blocking during a slow backend.start().
+        boot_entered = threading.Event()
+        allow_boot = threading.Event()
+        real_start = bridge_mod.LocalExecBackend.start
+
+        def _slow_start(
+            self: bridge_mod.LocalExecBackend, snapshot_image_id: str | None = None
+        ) -> str:
+            boot_entered.set()
+            allow_boot.wait(timeout=5.0)
+            return real_start(self, snapshot_image_id=snapshot_image_id)
+
+        monkeypatch.setattr(bridge_mod.LocalExecBackend, "start", _slow_start)
+        boot_thread = threading.Thread(
+            target=lambda: br.handle_exec_bash("slow-boot", {"command": "true", "cwd": "/workspace"})
+        )
+        boot_thread.start()
+        assert boot_entered.wait(timeout=5.0)
+
+        t0 = time.monotonic()
+        mid_status = br.handle_status({})
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5
+        assert mid_status["state"] == "starting"
+
+        allow_boot.set()
+        boot_thread.join(timeout=10.0)
+        assert not boot_thread.is_alive()
+    finally:
+        br.shutdown()
+
+
+def test_bridge_emit_handles_broken_pipe_cleanly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    monkeypatch.setenv("PI_MODAL_BACKEND", "local-exec")
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    br = bridge_mod.ModalBridge()
+    try:
+
+        class _BrokenStdout:
+            def write(self, _s: str) -> int:
+                raise BrokenPipeError("pipe closed")
+
+            def flush(self) -> None:
+                pass
+
+        monkeypatch.setattr(sys, "stdout", _BrokenStdout())
+        br.emit({"id": "1", "ok": True})
+        assert br._shutdown.is_set()
+    finally:
+        br.shutdown()
