@@ -440,9 +440,10 @@ export default function modalBackendExtension(pi: ExtensionAPI): void {
 
 			if (sub === "review") {
 				const list = !arg1 || arg1 === "list";
-				const valid = list ? !arg2 : (arg1 === "diff" || arg1 === "apply") && arg2 && /^\w+$/.test(arg2) && tokens.length === 3;
-				if (!valid) return safeNotify(ctx, "Usage: /modal review [list|diff <id>|apply <id>]", "warning");
-				const result = await pi.exec(path.join(packageRoot, "bin", "pi-modal-worker"), list ? ["--reviews"] : [`--${arg1}`, arg2!], { cwd: localCwd, timeout: 60000 });
+				const fetchPath = args.trim().match(/^review\s+fetch\s+\w+\s+(.+)$/)?.[1];
+				const valid = list ? !arg2 : arg2 && /^\w+$/.test(arg2) && (fetchPath || ((arg1 === "diff" || arg1 === "apply") && tokens.length === 3));
+				if (!valid) return safeNotify(ctx, "Usage: /modal review [list|diff <id>|apply <id>|fetch <id> <path>]", "warning");
+				const result = await pi.exec(path.join(packageRoot, "bin", "pi-modal-worker"), list ? ["--reviews"] : fetchPath ? ["--fetch", arg2!, fetchPath] : [`--${arg1}`, arg2!], { cwd: localCwd, timeout: 60000 });
 				const message = result.code === 0 ? result.stdout.trim() || "No pending reviews." : result.stderr.trim() || "Review failed.";
 				if (ctx.hasUI) safeNotify(ctx, message, result.code === 0 ? "info" : "error");
 				else console.error(message);

@@ -141,7 +141,7 @@ Override routing for any single `bash` or `!` command with a leading directive:
 
 ## Review and recovery
 
-Use `/modal review` to list pending bundles for this checkout, `/modal review diff <id>` to compare one with local files, and `/modal review apply <id>` to apply it. Conflicts block application. No running sandbox is required.
+Use `/modal review` to list pending bundles for this checkout, `/modal review diff <id>` to compare one with local files, and `/modal review apply <id>` to apply it. Conflicts block application. No running sandbox is required. `/modal review fetch <id> reports/tests.html` copies just that file into the local review directory and prints its path. Fetch never overwrites an existing copy or applies the patch.
 
 Set `PI_MODAL_SYNC=review` to collect worker edits without touching host files. Workers print the bundle path under `<agentDir>/modal-reviews/`. Inspect `review.json` for deletions and baseline hashes; inspect changed file contents with `tar -xOzf changes.tar.gz -- <path>`. From the original workspace, run `pi-modal-worker --apply <bundle-directory-name>`. If a touched file no longer matches its baseline, application stops before writing. Remove reviewed bundles manually when no longer needed.
 

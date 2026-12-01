@@ -35,7 +35,7 @@ from pi_modal_core import (
     run_doctor_checks,
     to_bytes,
 )
-from review import apply_bundle, pending_reviews, preview, save_bundle
+from review import apply_bundle, fetch_file, pending_reviews, preview, save_bundle
 
 
 def log(msg: str) -> None:
@@ -456,6 +456,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--reviews", action="store_true", help="List pending local reviews")
     parser.add_argument("--diff", metavar="REVIEW_ID", help="Preview a saved review")
+    parser.add_argument(
+        "--fetch",
+        nargs=2,
+        metavar=("REVIEW_ID", "PATH"),
+        help="Copy one regular file from a review",
+    )
     args = parser.parse_args(argv)
 
     if args.version:
@@ -467,14 +473,16 @@ def main(argv: list[str] | None = None) -> int:
             for name in pending_reviews(Path.cwd(), resolve_pi_agent_dir() / "modal-reviews"):
                 print(name)
             return 0
-        if args.apply or args.diff:
-            name = args.apply or args.diff
+        if args.apply or args.diff or args.fetch:
+            name = args.apply or args.diff or args.fetch[0]
             if not name.replace("_", "").isalnum():
                 raise ValueError("Invalid review ID")
             bundle = resolve_pi_agent_dir() / "modal-reviews" / name
             if bundle.is_symlink():
                 raise ValueError("Invalid review directory")
-            if args.diff:
+            if args.fetch:
+                print(fetch_file(Path.cwd(), bundle, args.fetch[1]))
+            elif args.diff:
                 for line in preview(Path.cwd(), bundle):
                     print(line)
             else:

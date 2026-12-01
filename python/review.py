@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tarfile
 import tempfile
 from pathlib import Path
@@ -52,6 +53,33 @@ def save_bundle(agent, root, baseline, changes, deleted, sync_env):
         )
     )
     return bundle
+
+
+def fetch_file(root, bundle, rel):
+    try:
+        manifest = json.loads((bundle / "review.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Cannot read review manifest: {exc}") from exc
+    if manifest["root"] != str(root.resolve()):
+        raise ValueError("Review belongs to another workspace")
+    if rel not in manifest["expected"] or is_secret_relpath(rel, manifest["sync_env"]):
+        raise ValueError("File not available in review")
+    validate_safe_relpath(root, rel)
+    with tarfile.open(bundle / "changes.tar.gz", "r:gz") as archive:
+        member = archive.getmember(rel)
+        if not member.isfile():
+            raise ValueError("Only regular files can be fetched")
+        dest = bundle / (
+            "artifact-" + hashlib.sha256(os.fsencode(rel)).hexdigest()[:16] + "-" + Path(rel).name
+        )
+        src = archive.extractfile(member)
+        if src is None:
+            raise ValueError("Missing file content")
+        with src, tempfile.NamedTemporaryFile(dir=bundle) as tmp:
+            shutil.copyfileobj(src, tmp)
+            tmp.flush()
+            os.link(tmp.name, dest)  # Publish only complete files; never overwrite.
+        return dest
 
 
 def pending_reviews(root, parent):
