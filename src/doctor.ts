@@ -117,7 +117,7 @@ export function formatDoctorReport(input: {
 			`- modalSdk: ${bridge.modalSdk.ok ? `ok (${bridge.modalSdk.version ?? "installed"})` : `FAIL (${bridge.modalSdk.error ?? "not installed"})`}`,
 		);
 		lines.push(
-			`- modalAuth: ${bridge.modalAuth.ok ? `ok (${bridge.modalAuth.source ?? "configured"})` : `missing (${bridge.modalAuth.error ?? "run modal token new"})`}`,
+			`- modalAuth: ${bridge.modalAuth.ok ? `ok (${bridge.modalAuth.source ?? "configured"})` : `missing (${bridge.modalAuth.error ?? "run modal setup"})`}`,
 		);
 		const cp = bridge.cloudProvider;
 		const cpSummary = cp.ok

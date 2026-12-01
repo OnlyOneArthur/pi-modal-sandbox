@@ -27,6 +27,23 @@ export interface ModalBridgeClientOptions {
 	env?: NodeJS.ProcessEnv;
 }
 
+export interface BridgeCallOptions {
+	onOutput?: (chunk: Buffer) => void;
+	signal?: AbortSignal;
+	cancelOnAbort?: boolean;
+	timeoutMs?: number;
+}
+
+export interface BridgeFsOpOptions {
+	signal?: AbortSignal;
+	timeoutMs?: number;
+}
+
+const DEFAULT_RPC_TIMEOUT_MS = 300_000;
+const DEFAULT_FS_OP_TIMEOUT_MS = 120_000;
+const STOP_RPC_TIMEOUT_MS = 4_000;
+const SIGTERM_GRACE_MS = 2_000;
+
 const VALID_STATES = new Set<SandboxState>([
 	"cold",
 	"starting",
@@ -54,6 +71,9 @@ export class ModalBridgeClient {
 	private readonly pending = new Map<string, PendingRequest>();
 	private readonly stateListeners = new Set<(event: BridgeStateEvent) => void>();
 	private configuredSignature: string | null = null;
+	private lastStatus: BridgeStatus | null = null;
+	private configureInFlight: Promise<BridgeStatus> | null = null;
+	private configureInFlightSignature: string | null = null;
 
 	constructor(options: ModalBridgeClientOptions = {}) {
 		const packageRoot = options.packageRoot ?? resolvePackageRoot();
@@ -77,6 +97,21 @@ export class ModalBridgeClient {
 	}
 
 	private emitState(event: BridgeStateEvent): void {
+		if (this.lastStatus) {
+			this.lastStatus = {
+				...this.lastStatus,
+				state: event.state,
+				...(event.activity !== undefined ? { activity: event.activity } : {}),
+				...(event.cpu !== undefined ? { cpu: event.cpu } : {}),
+				...(event.memoryMb !== undefined ? { memoryMb: event.memoryMb } : {}),
+				...(event.gpu !== undefined ? { gpu: event.gpu } : {}),
+				...(event.ports !== undefined ? { ports: [...event.ports] } : {}),
+				...(event.volumes !== undefined ? { volumes: { ...event.volumes } } : {}),
+				...(event.tunnels !== undefined ? { tunnels: { ...event.tunnels } } : {}),
+				...(event.sandboxId !== undefined ? { sandboxId: event.sandboxId } : {}),
+				...(event.snapshotImageId !== undefined ? { snapshotImageId: event.snapshotImageId } : {}),
+			};
+		}
 		for (const listener of this.stateListeners) {
 			try {
 				listener(event);
@@ -103,8 +138,13 @@ export class ModalBridgeClient {
 		});
 		this.proc = child;
 
+		child.stdin.on("error", () => {
+			// Swallow EPIPE / broken pipe errors on dead child stdin; write callback or close handles rejection.
+		});
+
 		child.stdout.setEncoding("utf-8");
 		child.stdout.on("data", (chunk: string) => {
+			if (this.proc !== child) return;
 			this.stdoutBuf += chunk;
 			while (true) {
 				const nl = this.stdoutBuf.indexOf("\n");
@@ -118,17 +158,23 @@ export class ModalBridgeClient {
 
 		child.stderr.setEncoding("utf-8");
 		child.stderr.on("data", (chunk: string) => {
+			if (this.proc !== child) return;
 			this.stderrTail = (this.stderrTail + chunk).slice(-4000);
 		});
 
 		child.on("error", (err: Error) => {
+			if (this.proc !== child) return;
 			this.failAllPending(`Modal bridge failed to spawn: ${err.message}`);
 			this.proc = null;
 			this.configuredSignature = null;
+			this.lastStatus = null;
+			this.configureInFlight = null;
+			this.configureInFlightSignature = null;
 			this.emitState({ event: "state", state: "error", activity: null });
 		});
 
 		child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+			if (this.proc !== child) return;
 			const tail = this.stderrTail.trim();
 			const detail = tail ? `\n${tail}` : "";
 			this.failAllPending(
@@ -136,6 +182,9 @@ export class ModalBridgeClient {
 			);
 			this.proc = null;
 			this.configuredSignature = null;
+			this.lastStatus = null;
+			this.configureInFlight = null;
+			this.configureInFlightSignature = null;
 			this.emitState({ event: "state", state: "cold", activity: null, tunnels: {} });
 		});
 	}
@@ -228,12 +277,12 @@ export class ModalBridgeClient {
 	async call<T = Record<string, unknown>>(
 		method: string,
 		params: Record<string, unknown> = {},
-		options?: {
-			onOutput?: (chunk: Buffer) => void;
-			signal?: AbortSignal;
-			cancelOnAbort?: boolean;
-		},
+		options?: BridgeCallOptions,
 	): Promise<T> {
+		if (options?.signal?.aborted) {
+			throw new Error("aborted");
+		}
+
 		this.ensureStarted();
 		const proc = this.proc;
 		if (!proc || !proc.stdin.writable) {
@@ -242,55 +291,87 @@ export class ModalBridgeClient {
 
 		const id = `r${this.nextId++}`;
 		const payload = `${JSON.stringify({ id, method, params })}\n`;
+		const timeoutMs =
+			options && "timeoutMs" in options ? options.timeoutMs : DEFAULT_RPC_TIMEOUT_MS;
 
 		return new Promise<T>((resolve, reject) => {
+			let settled = false;
 			let abortCleanup: (() => void) | undefined;
+			let timer: ReturnType<typeof setTimeout> | undefined;
 
 			const cleanup = (): void => {
 				if (abortCleanup) {
 					abortCleanup();
 					abortCleanup = undefined;
 				}
+				if (timer !== undefined) {
+					clearTimeout(timer);
+					timer = undefined;
+				}
+			};
+
+			const settleResolve = (value: unknown): void => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve(value as T);
+			};
+
+			const settleReject = (err: Error): void => {
+				if (settled) return;
+				settled = true;
+				this.pending.delete(id);
+				cleanup();
+				reject(err);
 			};
 
 			this.pending.set(id, {
-				resolve: (value: unknown) => {
-					cleanup();
-					resolve(value as T);
-				},
-				reject: (err: Error) => {
-					cleanup();
-					reject(err);
-				},
+				resolve: settleResolve,
+				reject: settleReject,
 				onOutput: options?.onOutput,
 			});
 
+			if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+				timer = setTimeout(() => {
+					if (settled) return;
+					if (options?.cancelOnAbort && this.isRunning()) {
+						void this.cancel(id).catch(() => {});
+					}
+					settleReject(new Error(`Modal bridge RPC "${method}" timed out after ${timeoutMs}ms.`));
+				}, timeoutMs);
+				timer.unref();
+			}
+
 			if (options?.signal) {
 				const onAbort = (): void => {
+					if (settled) return;
 					if (options.cancelOnAbort && this.isRunning()) {
 						void this.cancel(id).catch(() => {});
 					}
+					settleReject(new Error("aborted"));
 				};
 				if (options.signal.aborted) {
 					onAbort();
-				} else {
-					options.signal.addEventListener("abort", onAbort, { once: true });
-					abortCleanup = () => options.signal?.removeEventListener("abort", onAbort);
+					return;
 				}
+				options.signal.addEventListener("abort", onAbort, { once: true });
+				abortCleanup = () => options.signal?.removeEventListener("abort", onAbort);
 			}
 
 			proc.stdin.write(payload, (writeErr) => {
 				if (writeErr) {
-					this.pending.delete(id);
-					cleanup();
-					reject(writeErr);
+					settleReject(writeErr);
 				}
 			});
 		});
 	}
 
-	async ensureConfigured(cwd: string, mode: ModalMode, config: ModalConfig): Promise<BridgeStatus> {
-		const payload = {
+	private buildConfigurePayload(
+		cwd: string,
+		mode: ModalMode,
+		config: ModalConfig,
+	): Record<string, unknown> {
+		return {
 			cwd,
 			mode,
 			cpu: config.cpu,
@@ -305,40 +386,69 @@ export class ModalBridgeClient {
 			ports: config.ports,
 			volumes: config.volumes,
 		};
+	}
+
+	async ensureConfigured(cwd: string, mode: ModalMode, config: ModalConfig): Promise<BridgeStatus> {
+		const payload = this.buildConfigurePayload(cwd, mode, config);
 		const signature = JSON.stringify(payload);
+
 		if (this.isRunning() && this.configuredSignature === signature) {
+			if (this.lastStatus) {
+				return this.lastStatus;
+			}
 			return this.status();
 		}
-		const status = await this.call<BridgeStatus>("configure", payload);
-		this.configuredSignature = signature;
-		this.emitStateFromStatus(status);
-		return status;
+
+		if (this.configureInFlight) {
+			if (this.configureInFlightSignature === signature) {
+				return this.configureInFlight;
+			}
+			try {
+				await this.configureInFlight;
+			} catch {
+				// Previous configure failed; proceed with our configure attempt.
+			}
+			if (this.isRunning() && this.configuredSignature === signature && this.lastStatus) {
+				return this.lastStatus;
+			}
+		}
+
+		let run!: Promise<BridgeStatus>;
+		run = (async (): Promise<BridgeStatus> => {
+			const status = await this.call<BridgeStatus>("configure", payload);
+			if (this.configureInFlight === run && this.isRunning()) {
+				this.configuredSignature = signature;
+				this.lastStatus = status;
+				this.emitStateFromStatus(status);
+			}
+			return status;
+		})();
+
+		this.configureInFlight = run;
+		this.configureInFlightSignature = signature;
+		try {
+			return await run;
+		} finally {
+			if (this.configureInFlight === run) {
+				this.configureInFlight = null;
+				this.configureInFlightSignature = null;
+			}
+		}
 	}
 
 	async configure(cwd: string, mode: ModalMode, config: ModalConfig): Promise<BridgeStatus> {
-		const payload = {
-			cwd,
-			mode,
-			cpu: config.cpu,
-			memoryMb: config.memoryMb,
-			gpu: config.gpu,
-			sandboxTimeoutSec: config.sandboxTimeoutSec,
-			idleTimeoutSec: config.idleTimeoutSec,
-			maxArchiveMb: config.maxArchiveMb,
-			syncDotEnv: config.syncDotEnv,
-			allowHomeDirSync: config.allowHomeDirSync,
-			image: config.image,
-			ports: config.ports,
-			volumes: config.volumes,
-		};
+		const payload = this.buildConfigurePayload(cwd, mode, config);
+		const signature = JSON.stringify(payload);
 		const status = await this.call<BridgeStatus>("configure", payload);
-		this.configuredSignature = JSON.stringify(payload);
+		this.configuredSignature = signature;
+		this.lastStatus = status;
 		this.emitStateFromStatus(status);
 		return status;
 	}
 
 	async status(): Promise<BridgeStatus> {
 		const status = await this.call<BridgeStatus>("status", {});
+		this.lastStatus = status;
 		this.emitStateFromStatus(status);
 		return status;
 	}
@@ -354,6 +464,7 @@ export class ModalBridgeClient {
 
 		const status = await this.call<BridgeStatus>("reconfigure", cleanParams);
 		this.configuredSignature = null;
+		this.lastStatus = status;
 		this.emitStateFromStatus(status);
 		return status;
 	}
@@ -378,11 +489,12 @@ export class ModalBridgeClient {
 			onOutput: options?.onOutput,
 			signal: options?.signal,
 			cancelOnAbort: true,
+			timeoutMs: undefined,
 		});
 	}
 
 	async cancel(targetId: string): Promise<{ cancelled: boolean }> {
-		return this.call<{ cancelled: boolean }>("cancel", { targetId });
+		return this.call<{ cancelled: boolean }>("cancel", { targetId }, { timeoutMs: 5_000 });
 	}
 
 	async syncPush(): Promise<BridgeSyncResult> {
@@ -393,12 +505,19 @@ export class ModalBridgeClient {
 		return this.call<BridgeSyncResult>("sync_pull", {});
 	}
 
-	async fsOp<T = Record<string, unknown>>(params: Record<string, unknown>): Promise<T> {
-		return this.call<T>("fs_op", params);
+	async fsOp<T = Record<string, unknown>>(
+		params: Record<string, unknown>,
+		options?: BridgeFsOpOptions,
+	): Promise<T> {
+		return this.call<T>("fs_op", params, {
+			signal: options?.signal,
+			timeoutMs: options?.timeoutMs ?? DEFAULT_FS_OP_TIMEOUT_MS,
+		});
 	}
 
 	async hibernate(): Promise<BridgeStatus> {
 		const status = await this.call<BridgeStatus>("hibernate", {});
+		this.lastStatus = status;
 		this.emitStateFromStatus(status);
 		return status;
 	}
@@ -406,6 +525,7 @@ export class ModalBridgeClient {
 	async stop(pull = false): Promise<BridgeStatus> {
 		const status = await this.call<BridgeStatus>("stop", { pull });
 		this.configuredSignature = null;
+		this.lastStatus = status;
 		this.emitStateFromStatus(status);
 		return status;
 	}
@@ -413,28 +533,80 @@ export class ModalBridgeClient {
 	async stopAndClose(pull = false): Promise<void> {
 		const proc = this.proc;
 		if (!proc) return;
-		try {
-			await Promise.race([
-				this.call("stop", { pull }),
-				new Promise<void>((resolve) => setTimeout(resolve, 4000)),
-			]);
-		} catch {
-			// Best effort graceful stop before termination.
+
+		if (this.isRunning()) {
+			let stopTimer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				const stopCall = this.call("stop", { pull }, { timeoutMs: STOP_RPC_TIMEOUT_MS });
+				stopCall.catch(() => {});
+				await Promise.race([
+					stopCall,
+					new Promise<void>((resolve) => {
+						stopTimer = setTimeout(resolve, STOP_RPC_TIMEOUT_MS);
+						stopTimer.unref();
+					}),
+				]);
+			} catch {
+				// Best effort graceful stop before termination.
+			} finally {
+				if (stopTimer !== undefined) {
+					clearTimeout(stopTimer);
+				}
+			}
 		}
+
+		if (this.proc === proc) {
+			this.proc = null;
+			this.configuredSignature = null;
+			this.lastStatus = null;
+			this.configureInFlight = null;
+			this.configureInFlightSignature = null;
+			this.failAllPending("Modal bridge stopped.");
+			this.emitState({ event: "state", state: "cold", activity: null, tunnels: {} });
+		}
+
 		try {
 			proc.stdin.end();
 		} catch {
 			// Ignore already closed stdin.
 		}
-		try {
-			proc.kill("SIGTERM");
-		} catch {
-			// Ignore already exited child.
+
+		if (proc.exitCode === null && proc.signalCode === null) {
+			await new Promise<void>((resolve) => {
+				let killTimer: ReturnType<typeof setTimeout> | undefined;
+				const finish = (): void => {
+					if (killTimer !== undefined) {
+						clearTimeout(killTimer);
+						killTimer = undefined;
+					}
+					proc.off("exit", finish);
+					proc.off("close", finish);
+					resolve();
+				};
+
+				proc.once("exit", finish);
+				proc.once("close", finish);
+
+				try {
+					proc.kill("SIGTERM");
+				} catch {
+					finish();
+					return;
+				}
+
+				killTimer = setTimeout(() => {
+					try {
+						if (proc.exitCode === null && proc.signalCode === null) {
+							proc.kill("SIGKILL");
+						}
+					} catch {
+						// Ignore already exited child.
+					}
+					finish();
+				}, SIGTERM_GRACE_MS);
+				killTimer.unref();
+			});
 		}
-		this.failAllPending("Modal bridge stopped.");
-		this.proc = null;
-		this.configuredSignature = null;
-		this.emitState({ event: "state", state: "cold", activity: null, tunnels: {} });
 	}
 
 	private emitStateFromStatus(status: BridgeStatus): void {

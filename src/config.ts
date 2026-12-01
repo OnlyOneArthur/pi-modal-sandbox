@@ -2,12 +2,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type {
-	LoadedModalConfig,
-	ModalConfig,
-	ModalConfigOverrides,
-	ModalImageConfig,
-	ModalMode,
+import {
+	HOST_FS_ONLY_TOOLS,
+	type LoadedModalConfig,
+	type ModalConfig,
+	type ModalConfigOverrides,
+	type ModalImageConfig,
+	type ModalMode,
 } from "./types.ts";
 
 export const DEFAULT_LOCAL_COMMAND_PREFIXES: readonly string[] = [
@@ -29,7 +30,57 @@ export const DEFAULT_LOCAL_COMMAND_PREFIXES: readonly string[] = [
 	"modal ",
 ];
 
-export const PROJECT_RESTRICTED_KEYS = ["allowHomeDirSync", "syncDotEnv"] as const;
+export const PROJECT_RESTRICTED_KEYS = [
+	"allowHomeDirSync",
+	"syncDotEnv",
+	"defaultMode",
+	"localCommandPrefixes",
+	"localCommandRegexes",
+	"trustedProjects",
+	"hostOnlyTools",
+	"allowLlmLocalDirective",
+] as const;
+
+export const PROJECT_PRIVILEGED_KEYS = [
+	"volumes",
+	"ports",
+	"workerModel",
+	"image",
+	"gpu",
+	"cpu",
+	"memoryMb",
+	"sandboxTimeoutSec",
+	"idleTimeoutSec",
+	"maxArchiveMb",
+] as const;
+
+export const CONFIG_BOUNDS = {
+	cpu: { min: 0.125, max: 64 },
+	memoryMb: { min: 128, max: 335872 },
+	sandboxTimeoutSec: { min: 60, max: 86400 },
+	idleTimeoutSec: { min: 0, max: 86400 },
+	maxArchiveMb: { min: 1, max: 2048 },
+} as const;
+
+const KNOWN_MODAL_GPU_BASES = new Set<string>([
+	"T4",
+	"L4",
+	"A10G",
+	"L40S",
+	"A100",
+	"A100-40GB",
+	"A100-80GB",
+	"H100",
+	"H200",
+	"B200",
+]);
+
+const VOLUME_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const GPU_SPEC_RE = /^([A-Za-z0-9-]+)(?::([1-8]))?$/;
+
+export interface LoadModalConfigOptions {
+	trustedProject?: boolean;
+}
 
 export const DEFAULT_MODAL_CONFIG: Readonly<ModalConfig> = {
 	defaultMode: "off",
@@ -54,6 +105,9 @@ export const DEFAULT_MODAL_CONFIG: Readonly<ModalConfig> = {
 	},
 	localCommandPrefixes: [...DEFAULT_LOCAL_COMMAND_PREFIXES],
 	localCommandRegexes: [],
+	trustedProjects: [],
+	hostOnlyTools: [...HOST_FS_ONLY_TOOLS],
+	allowLlmLocalDirective: false,
 };
 
 export function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -81,6 +135,8 @@ export function cloneConfig(cfg: ModalConfig): ModalConfig {
 		},
 		localCommandPrefixes: [...cfg.localCommandPrefixes],
 		localCommandRegexes: [...cfg.localCommandRegexes],
+		trustedProjects: [...cfg.trustedProjects],
+		hostOnlyTools: [...cfg.hostOnlyTools],
 	};
 }
 
@@ -91,6 +147,20 @@ export function normalizeMode(value: unknown, fallback: ModalMode = "off"): Moda
 		return lowered;
 	}
 	return fallback;
+}
+
+export function isValidGpuSpec(gpu: string): boolean {
+	if (typeof gpu !== "string") return false;
+	const trimmed = gpu.trim();
+	if (!trimmed) return false;
+	const lowered = trimmed.toLowerCase();
+	if (lowered === "off" || lowered === "none" || lowered === "null") {
+		return true;
+	}
+	const match = GPU_SPEC_RE.exec(trimmed);
+	if (!match) return false;
+	const base = (match[1] ?? "").toUpperCase();
+	return KNOWN_MODAL_GPU_BASES.has(base);
 }
 
 export function normalizeGpu(value: unknown): string | null {
@@ -115,9 +185,24 @@ export function normalizePorts(value: unknown): number[] {
 	return [...seen].sort((a, b) => a - b);
 }
 
+export function normalizeMountPath(mountPath: string): string {
+	const trimmed = mountPath.trim();
+	if (!trimmed) return "";
+	const normalized = path.posix.normalize(trimmed);
+	if (normalized.length > 1) {
+		return normalized.replace(/\/+$/, "") || "/";
+	}
+	return normalized;
+}
+
+export function isValidVolumeName(name: string): boolean {
+	return typeof name === "string" && VOLUME_NAME_RE.test(name);
+}
+
 export function isValidMountPath(mountPath: string): boolean {
-	if (!mountPath.startsWith("/")) return false;
-	const normalized = path.posix.normalize(mountPath);
+	const trimmed = mountPath.trim();
+	if (!trimmed.startsWith("/")) return false;
+	const normalized = normalizeMountPath(trimmed);
 	if (normalized === "/" || normalized === "/workspace" || normalized.startsWith("/workspace/")) {
 		return false;
 	}
@@ -138,12 +223,17 @@ export function normalizeVolumes(value: unknown): Record<string, string> {
 		const kIsPath = k.startsWith("/");
 		const vIsPath = v.startsWith("/");
 		if (kIsPath === vIsPath) continue;
-		const mountPath = kIsPath ? k : v;
+		const rawMountPath = kIsPath ? k : v;
 		const volumeName = kIsPath ? v : k;
-		if (!isValidMountPath(mountPath)) continue;
-		out[path.posix.normalize(mountPath)] = volumeName;
+		const mountPath = normalizeMountPath(rawMountPath);
+		if (!isValidMountPath(mountPath) || !isValidVolumeName(volumeName)) continue;
+		out[mountPath] = volumeName;
 	}
 	return out;
+}
+
+function isInRange(value: unknown, min: number, max: number): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= min && value <= max;
 }
 
 function normalizeStringArray(value: unknown): string[] | undefined {
@@ -200,6 +290,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function expandTildePath(rawPath: string): string {
+	if (rawPath === "~") return os.homedir();
+	if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+		return path.join(os.homedir(), rawPath.slice(2));
+	}
+	return rawPath;
+}
+
 function readJsonObject(filePath: string): {
 	loaded: boolean;
 	data: Record<string, unknown> | null;
@@ -234,37 +332,34 @@ function applyRawConfig(
 	raw: Record<string, unknown>,
 	allowRestrictedSecurityKeys: boolean,
 ): void {
-	if (raw.defaultMode !== undefined) {
-		target.defaultMode = normalizeMode(raw.defaultMode, target.defaultMode);
-	}
-	if (typeof raw.cpu === "number" && Number.isFinite(raw.cpu) && raw.cpu > 0) {
+	if (isInRange(raw.cpu, CONFIG_BOUNDS.cpu.min, CONFIG_BOUNDS.cpu.max)) {
 		target.cpu = raw.cpu;
 	}
-	if (typeof raw.memoryMb === "number" && Number.isFinite(raw.memoryMb) && raw.memoryMb > 0) {
+	if (isInRange(raw.memoryMb, CONFIG_BOUNDS.memoryMb.min, CONFIG_BOUNDS.memoryMb.max)) {
 		target.memoryMb = Math.round(raw.memoryMb);
 	}
 	if ("gpu" in raw) {
 		target.gpu = normalizeGpu(raw.gpu);
 	}
 	if (
-		typeof raw.sandboxTimeoutSec === "number" &&
-		Number.isFinite(raw.sandboxTimeoutSec) &&
-		raw.sandboxTimeoutSec > 0
+		isInRange(
+			raw.sandboxTimeoutSec,
+			CONFIG_BOUNDS.sandboxTimeoutSec.min,
+			CONFIG_BOUNDS.sandboxTimeoutSec.max,
+		)
 	) {
 		target.sandboxTimeoutSec = Math.round(raw.sandboxTimeoutSec);
 	}
 	if (
-		typeof raw.idleTimeoutSec === "number" &&
-		Number.isFinite(raw.idleTimeoutSec) &&
-		raw.idleTimeoutSec >= 0
+		isInRange(
+			raw.idleTimeoutSec,
+			CONFIG_BOUNDS.idleTimeoutSec.min,
+			CONFIG_BOUNDS.idleTimeoutSec.max,
+		)
 	) {
 		target.idleTimeoutSec = Math.round(raw.idleTimeoutSec);
 	}
-	if (
-		typeof raw.maxArchiveMb === "number" &&
-		Number.isFinite(raw.maxArchiveMb) &&
-		raw.maxArchiveMb > 0
-	) {
+	if (isInRange(raw.maxArchiveMb, CONFIG_BOUNDS.maxArchiveMb.min, CONFIG_BOUNDS.maxArchiveMb.max)) {
 		target.maxArchiveMb = Math.round(raw.maxArchiveMb);
 	}
 	if (typeof raw.widget === "boolean") {
@@ -289,22 +384,35 @@ function applyRawConfig(
 	if (raw.image !== undefined) {
 		target.image = mergeImageConfig(target.image, raw.image);
 	}
-	if (Array.isArray(raw.localCommandPrefixes)) {
-		target.localCommandPrefixes = raw.localCommandPrefixes.filter(
-			(item): item is string => typeof item === "string" && item.length > 0,
-		);
-	}
-	if (Array.isArray(raw.localCommandRegexes)) {
-		target.localCommandRegexes = raw.localCommandRegexes.filter(
-			(item): item is string => typeof item === "string" && item.length > 0,
-		);
-	}
+
 	if (allowRestrictedSecurityKeys) {
+		if (raw.defaultMode !== undefined) {
+			target.defaultMode = normalizeMode(raw.defaultMode, target.defaultMode);
+		}
+		if (Array.isArray(raw.localCommandPrefixes)) {
+			target.localCommandPrefixes = raw.localCommandPrefixes.filter(
+				(item): item is string => typeof item === "string" && item.length > 0,
+			);
+		}
+		if (Array.isArray(raw.localCommandRegexes)) {
+			target.localCommandRegexes = raw.localCommandRegexes.filter(
+				(item): item is string => typeof item === "string" && item.length > 0,
+			);
+		}
 		if (typeof raw.syncDotEnv === "boolean") {
 			target.syncDotEnv = raw.syncDotEnv;
 		}
 		if (typeof raw.allowHomeDirSync === "boolean") {
 			target.allowHomeDirSync = raw.allowHomeDirSync;
+		}
+		if (Array.isArray(raw.trustedProjects)) {
+			target.trustedProjects = normalizeStringArray(raw.trustedProjects) ?? [];
+		}
+		if (Array.isArray(raw.hostOnlyTools)) {
+			target.hostOnlyTools = normalizeStringArray(raw.hostOnlyTools) ?? [];
+		}
+		if (typeof raw.allowLlmLocalDirective === "boolean") {
+			target.allowLlmLocalDirective = raw.allowLlmLocalDirective;
 		}
 	}
 }
@@ -313,13 +421,16 @@ export function loadModalConfig(
 	cwd: string,
 	env: NodeJS.ProcessEnv = process.env,
 	sessionOverrides?: ModalConfigOverrides,
+	options?: LoadModalConfigOptions,
 ): LoadedModalConfig {
 	const config = cloneConfig(DEFAULT_MODAL_CONFIG);
+	const resolvedCwd = path.resolve(cwd);
 	const agentDir = resolvePiAgentDir(env);
 	const globalConfigPath = path.join(agentDir, "modal-backend.json");
-	const projectConfigPath = path.join(path.resolve(cwd), ".pi", "modal.json");
+	const projectConfigPath = path.join(resolvedCwd, ".pi", "modal.json");
 	const trustWarnings: string[] = [];
 	const envOverrides: string[] = [];
+	const untrustedProjectKeys: string[] = [];
 
 	// 1. Global personal config (<agentDir>/modal-backend.json) — trusted scope
 	const globalRead = readJsonObject(globalConfigPath);
@@ -328,7 +439,15 @@ export function loadModalConfig(
 		applyRawConfig(config, globalRead.data, true);
 	}
 
-	// 2. Project config (<cwd>/.pi/modal.json) — untrusted repo scope
+	const isInTrustedProjects = config.trustedProjects.some(
+		(entry) => path.resolve(expandTildePath(entry)) === resolvedCwd,
+	);
+	const projectTrusted =
+		options?.trustedProject === true ||
+		env.PI_MODAL_TRUST_PROJECT?.trim() === "1" ||
+		isInTrustedProjects;
+
+	// 2. Project config (<cwd>/.pi/modal.json) — repo scope gated by trust boundary
 	const projectRead = readJsonObject(projectConfigPath);
 	if (projectRead.warning) trustWarnings.push(projectRead.warning);
 	if (projectRead.data) {
@@ -338,6 +457,19 @@ export function loadModalConfig(
 				delete sanitized[restrictedKey];
 				trustWarnings.push(
 					`Security trust boundary: ignored "${restrictedKey}" in project config (${projectConfigPath}); configure it only in personal ${globalConfigPath}.`,
+				);
+			}
+		}
+		if (!projectTrusted) {
+			for (const privilegedKey of PROJECT_PRIVILEGED_KEYS) {
+				if (privilegedKey in sanitized) {
+					delete sanitized[privilegedKey];
+					untrustedProjectKeys.push(privilegedKey);
+				}
+			}
+			if (untrustedProjectKeys.length > 0) {
+				trustWarnings.push(
+					`Untrusted project config (${projectConfigPath}): ignored ${untrustedProjectKeys.join(", ")}. Run /modal trust or add "${resolvedCwd}" to trustedProjects in ${globalConfigPath} to enable them.`,
 				);
 			}
 		}
@@ -354,14 +486,14 @@ export function loadModalConfig(
 	}
 	if (env.PI_MODAL_CPU?.trim()) {
 		const parsedCpu = Number(env.PI_MODAL_CPU.trim());
-		if (Number.isFinite(parsedCpu) && parsedCpu > 0) {
+		if (isInRange(parsedCpu, CONFIG_BOUNDS.cpu.min, CONFIG_BOUNDS.cpu.max)) {
 			config.cpu = parsedCpu;
 			envOverrides.push(`PI_MODAL_CPU=${parsedCpu}`);
 		}
 	}
 	if (env.PI_MODAL_MEMORY_MB?.trim()) {
 		const parsedMem = Number(env.PI_MODAL_MEMORY_MB.trim());
-		if (Number.isFinite(parsedMem) && parsedMem > 0) {
+		if (isInRange(parsedMem, CONFIG_BOUNDS.memoryMb.min, CONFIG_BOUNDS.memoryMb.max)) {
 			config.memoryMb = Math.round(parsedMem);
 			envOverrides.push(`PI_MODAL_MEMORY_MB=${config.memoryMb}`);
 		}
@@ -373,17 +505,11 @@ export function loadModalConfig(
 
 	// 4. Live session overrides (/modal scale, gpu, tunnel, volume, widget)
 	if (sessionOverrides) {
-		if (
-			typeof sessionOverrides.cpu === "number" &&
-			Number.isFinite(sessionOverrides.cpu) &&
-			sessionOverrides.cpu > 0
-		) {
+		if (isInRange(sessionOverrides.cpu, CONFIG_BOUNDS.cpu.min, CONFIG_BOUNDS.cpu.max)) {
 			config.cpu = sessionOverrides.cpu;
 		}
 		if (
-			typeof sessionOverrides.memoryMb === "number" &&
-			Number.isFinite(sessionOverrides.memoryMb) &&
-			sessionOverrides.memoryMb > 0
+			isInRange(sessionOverrides.memoryMb, CONFIG_BOUNDS.memoryMb.min, CONFIG_BOUNDS.memoryMb.max)
 		) {
 			config.memoryMb = Math.round(sessionOverrides.memoryMb);
 		}
@@ -411,6 +537,8 @@ export function loadModalConfig(
 		globalConfigLoaded: globalRead.loaded,
 		projectConfigPath,
 		projectConfigLoaded: projectRead.loaded,
+		projectTrusted,
+		untrustedProjectKeys,
 		trustWarnings,
 		envOverrides,
 	};

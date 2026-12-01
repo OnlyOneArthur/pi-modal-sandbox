@@ -42,6 +42,10 @@ export function parseGpuRatePerSec(gpu: string | null | undefined): number {
 	return unitRate * count;
 }
 
+export function hasUnknownGpuRate(gpu: string | null | undefined): boolean {
+	return typeof gpu === "string" && gpu.trim().length > 0 && parseGpuRatePerSec(gpu) === 0;
+}
+
 export function computeRatePerSec(spec: ComputeSpec): number {
 	const cpuCost = Math.max(0, spec.cpu) * MODAL_CPU_RATE_PER_SEC;
 	const memGiB = Math.max(0, spec.memoryMb) / 1024;
@@ -64,15 +68,30 @@ export function formatDuration(ms: number): string {
 	return `${secs}s`;
 }
 
-export function formatCostUsd(usd: number): string {
-	return `~$${Math.max(0, usd).toFixed(4)}`;
+export function formatCostUsd(usd: number, unknownGpu = false): string {
+	const base = `~$${Math.max(0, usd).toFixed(4)}`;
+	return unknownGpu ? `${base} (?)` : base;
 }
 
 export function formatComputeSpec(spec: ComputeSpec): string {
 	const memGiB = spec.memoryMb / 1024;
 	const memStr = Number.isInteger(memGiB) ? `${memGiB}G` : `${memGiB.toFixed(1)}G`;
-	const cpuStr = Number.isInteger(spec.cpu) ? `${spec.cpu}c` : `${spec.cpu}c`;
+	const cpuStr = Number.isInteger(spec.cpu) ? `${spec.cpu}c` : `${Number(spec.cpu.toFixed(2))}c`;
 	return spec.gpu ? `${cpuStr}/${memStr}/${spec.gpu}` : `${cpuStr}/${memStr}`;
+}
+
+function truncateLine(line: string, maxWidth?: number): string {
+	if (maxWidth === undefined || !Number.isFinite(maxWidth) || maxWidth <= 0) {
+		return line;
+	}
+	const width = Math.floor(maxWidth);
+	if (width <= 0 || line.length <= width) {
+		return line;
+	}
+	if (width === 1) {
+		return "…";
+	}
+	return `${line.slice(0, width - 1)}…`;
 }
 
 export interface TelemetryUpdatePatch {
@@ -108,6 +127,7 @@ function specsEqual(a: ComputeSpec, b: ComputeSpec): boolean {
 
 export class ModalTelemetry {
 	private readonly now: () => number;
+	private readonly defaultSpec: ComputeSpec;
 	private mode: ModalMode = "off";
 	private state: SandboxState = "cold";
 	private spec: ComputeSpec;
@@ -123,10 +143,25 @@ export class ModalTelemetry {
 
 	constructor(options: ModalTelemetryOptions = {}) {
 		this.now = options.now ?? (() => Date.now());
-		this.spec = options.initialSpec
+		this.defaultSpec = options.initialSpec
 			? { ...options.initialSpec }
 			: { cpu: 4, memoryMb: 8192, gpu: null };
+		this.spec = { ...this.defaultSpec };
 		this.widgetEnabled = options.widgetEnabled ?? true;
+	}
+
+	reset(initialSpec?: ComputeSpec): void {
+		this.mode = "off";
+		this.state = "cold";
+		this.spec = initialSpec ? { ...initialSpec } : { ...this.defaultSpec };
+		this.activity = null;
+		this.ports = [];
+		this.volumes = {};
+		this.tunnels = {};
+		this.sandboxId = null;
+		this.snapshotImageId = null;
+		this.completedSegments = [];
+		this.activeSegment = null;
 	}
 
 	private closeActiveSegment(endMs: number): void {
@@ -150,6 +185,12 @@ export class ModalTelemetry {
 			spec: { ...spec },
 			ratePerSec: computeRatePerSec(spec),
 		};
+	}
+
+	private hasUnknownGpuCost(snap: TelemetrySnapshot): boolean {
+		if (hasUnknownGpuRate(snap.spec.gpu)) return true;
+		if (this.activeSegment && hasUnknownGpuRate(this.activeSegment.spec.gpu)) return true;
+		return this.completedSegments.some((seg) => hasUnknownGpuRate(seg.spec.gpu));
 	}
 
 	update(patch: TelemetryUpdatePatch, timestampMs?: number): void {
@@ -247,16 +288,18 @@ export class ModalTelemetry {
 		}
 		const tunnelCount = Object.keys(snap.tunnels).length;
 		const tunnelTag = tunnelCount > 0 ? ` ${tunnelCount}t` : "";
-		return `modal:${snap.mode} [${snap.state}] ${formatComputeSpec(snap.spec)}${tunnelTag} ${formatCostUsd(snap.estimatedCostUsd)}`;
+		const costStr = formatCostUsd(snap.estimatedCostUsd, this.hasUnknownGpuCost(snap));
+		return `modal:${snap.mode} [${snap.state}] ${formatComputeSpec(snap.spec)}${tunnelTag} ${costStr}`;
 	}
 
-	formatWidgetLines(timestampMs?: number): string[] | undefined {
+	formatWidgetLines(timestampMs?: number, maxWidth?: number): string[] | undefined {
 		const snap = this.getSnapshot(timestampMs);
 		if (snap.mode === "off" || !snap.widgetEnabled) {
 			return undefined;
 		}
 
-		const line1 = `Modal [${snap.mode} | ${snap.state}]  ${formatComputeSpec(snap.spec)}  uptime ${formatDuration(snap.activeUptimeMs)}  ${formatCostUsd(snap.estimatedCostUsd)}`;
+		const costStr = formatCostUsd(snap.estimatedCostUsd, this.hasUnknownGpuCost(snap));
+		const line1 = `Modal [${snap.mode} | ${snap.state}]  ${formatComputeSpec(snap.spec)}  uptime ${formatDuration(snap.activeUptimeMs)}  ${costStr}`;
 
 		const parts: string[] = [];
 		const activityLabel = snap.activity ?? (snap.state === "running" ? "idle" : snap.state);
@@ -275,6 +318,7 @@ export class ModalTelemetry {
 			parts.push(`volumes: ${volumeCount}`);
 		}
 
-		return [line1, parts.join("  |  ")];
+		const line2 = parts.join("  |  ");
+		return [truncateLine(line1, maxWidth), truncateLine(line2, maxWidth)];
 	}
 }
