@@ -1,6 +1,137 @@
 import * as path from "node:path";
 import { GUEST_WORKSPACE, type ModalConfig, type ModalMode, type RoutingDecision } from "./types.ts";
 
+export interface BashRoutingOptions {
+	allowLocalDirective?: boolean;
+}
+
+const MAX_REGEX_PATTERN_LENGTH = 256;
+const MAX_REGEX_CACHE_SIZE = 128;
+
+// Shell chaining, pipeline, command-substitution, process-substitution, and newline operators.
+const SHELL_COMPOUND_OPERATOR_RE = /(?:;|&&|\|\||\||`|\$\(|<\(|>\(|\r|\n)/;
+
+const compiledRegexCache = new Map<string, RegExp | null>();
+
+export function hasShellCompoundOperator(command: string): boolean {
+	return SHELL_COMPOUND_OPERATOR_RE.test(command);
+}
+
+/**
+ * Reject overly long regexes and nested repeating quantifiers (e.g. `(a+)+`, `(\w+\s*)+`)
+ * that can trigger catastrophic backtracking (ReDoS).
+ */
+export function isSafeRegexPattern(pattern: string): boolean {
+	if (!pattern || pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+		return false;
+	}
+
+	const groupStack: Array<{ hasRepeater: boolean }> = [];
+	let inCharClass = false;
+
+	const parseBraceQuantifier = (startIdx: number): { endIdx: number; repeating: boolean } | null => {
+		if (pattern[startIdx] !== "{") return null;
+		const closeIdx = pattern.indexOf("}", startIdx + 1);
+		if (closeIdx === -1) return null;
+		const body = pattern.slice(startIdx + 1, closeIdx);
+		const match = /^(\d+)(?:,(\d*))?$/.exec(body);
+		if (!match) return null;
+		const min = Number(match[1]);
+		const maxRaw = match[2];
+		const repeating =
+			maxRaw === undefined ? min > 1 : maxRaw === "" ? true : Number(maxRaw) > 1;
+		return { endIdx: closeIdx, repeating };
+	};
+
+	for (let i = 0; i < pattern.length; i++) {
+		const ch = pattern[i]!;
+		if (ch === "\\") {
+			i++;
+			continue;
+		}
+		if (inCharClass) {
+			if (ch === "]") inCharClass = false;
+			continue;
+		}
+		if (ch === "[") {
+			inCharClass = true;
+			continue;
+		}
+		if (ch === "(") {
+			groupStack.push({ hasRepeater: false });
+			continue;
+		}
+		if (ch === ")") {
+			const closed = groupStack.pop();
+			if (!closed) continue;
+
+			const next = pattern[i + 1];
+			let outerRepeating = false;
+			if (next === "+" || next === "*") {
+				outerRepeating = true;
+				i++;
+			} else if (next === "{") {
+				const brace = parseBraceQuantifier(i + 1);
+				if (brace) {
+					outerRepeating = brace.repeating;
+					i = brace.endIdx;
+				}
+			}
+
+			if (outerRepeating && closed.hasRepeater) {
+				return false;
+			}
+			if ((outerRepeating || closed.hasRepeater) && groupStack.length > 0) {
+				groupStack[groupStack.length - 1]!.hasRepeater = true;
+			}
+			continue;
+		}
+
+		if (ch === "+" || ch === "*") {
+			if (groupStack.length > 0) {
+				groupStack[groupStack.length - 1]!.hasRepeater = true;
+			}
+			continue;
+		}
+
+		if (ch === "{") {
+			const brace = parseBraceQuantifier(i);
+			if (brace) {
+				if (brace.repeating && groupStack.length > 0) {
+					groupStack[groupStack.length - 1]!.hasRepeater = true;
+				}
+				i = brace.endIdx;
+			}
+		}
+	}
+
+	return true;
+}
+
+function getCachedSafeRegex(pattern: string): RegExp | null {
+	if (compiledRegexCache.has(pattern)) {
+		return compiledRegexCache.get(pattern) ?? null;
+	}
+
+	let compiled: RegExp | null = null;
+	if (isSafeRegexPattern(pattern)) {
+		try {
+			compiled = new RegExp(pattern, "i");
+		} catch {
+			compiled = null;
+		}
+	}
+
+	if (compiledRegexCache.size >= MAX_REGEX_CACHE_SIZE) {
+		const oldestKey = compiledRegexCache.keys().next().value;
+		if (oldestKey !== undefined) {
+			compiledRegexCache.delete(oldestKey);
+		}
+	}
+	compiledRegexCache.set(pattern, compiled);
+	return compiled;
+}
+
 export function stripLeadingEnvAssignments(cmd: string): string {
 	let rest = cmd.trimStart();
 	const assignRe = /^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'(?:[^'])*'|[^\s]*)\s+/;
@@ -16,15 +147,27 @@ export function resolveBashRouting(
 	rawCommand: string,
 	mode: ModalMode,
 	config: Pick<ModalConfig, "localCommandPrefixes" | "localCommandRegexes">,
+	options?: BashRoutingOptions,
 ): RoutingDecision {
 	const trimmed = rawCommand.trimStart();
+	const allowLocalDirective = options?.allowLocalDirective === true;
 
 	const localDirective = /^(?:@local|#local)(?:\s+|$)/i.exec(trimmed);
 	if (localDirective) {
+		if (allowLocalDirective) {
+			return {
+				target: "local",
+				command: trimmed.slice(localDirective[0].length),
+				reason: "directive @local",
+			};
+		}
+		if (mode === "off") {
+			return { target: "local", command: rawCommand, reason: "mode=off" };
+		}
 		return {
-			target: "local",
-			command: trimmed.slice(localDirective[0].length),
-			reason: "directive @local",
+			target: "modal",
+			command: rawCommand,
+			reason: "directive @local blocked",
 		};
 	}
 
@@ -43,30 +186,29 @@ export function resolveBashRouting(
 
 	const effective = stripLeadingEnvAssignments(trimmed);
 
-	for (const prefix of config.localCommandPrefixes) {
-		if (!prefix) continue;
-		if (effective.startsWith(prefix) || effective === prefix.trim()) {
-			return {
-				target: "local",
-				command: rawCommand,
-				reason: `local prefix "${prefix.trim()}"`,
-			};
+	if (!hasShellCompoundOperator(trimmed)) {
+		for (const prefix of config.localCommandPrefixes) {
+			if (!prefix) continue;
+			if (effective.startsWith(prefix) || effective === prefix.trim()) {
+				return {
+					target: "local",
+					command: rawCommand,
+					reason: `local prefix "${prefix.trim()}"`,
+				};
+			}
 		}
 	}
 
 	for (const pattern of config.localCommandRegexes) {
 		if (!pattern) continue;
-		try {
-			const re = new RegExp(pattern, "i");
-			if (re.test(effective) || re.test(trimmed)) {
-				return {
-					target: "local",
-					command: rawCommand,
-					reason: `local regex /${pattern}/`,
-				};
-			}
-		} catch {
-			// Ignore invalid user-supplied regex rather than crashing tool execution.
+		const re = getCachedSafeRegex(pattern);
+		if (!re) continue;
+		if (re.test(effective) || re.test(trimmed)) {
+			return {
+				target: "local",
+				command: rawCommand,
+				reason: `local regex /${pattern}/`,
+			};
 		}
 	}
 
@@ -90,7 +232,7 @@ export function toGuestPath(localCwd: string, inputPath: string): string {
 		if (rel === "") {
 			return GUEST_WORKSPACE;
 		}
-		if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+		if (rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !path.isAbsolute(rel)) {
 			const posixRel = rel.split(path.sep).join("/");
 			return path.posix.join(GUEST_WORKSPACE, posixRel);
 		}

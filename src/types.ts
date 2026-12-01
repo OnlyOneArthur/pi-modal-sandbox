@@ -36,6 +36,9 @@ export interface ModalConfig {
 	image: ModalImageConfig;
 	localCommandPrefixes: string[];
 	localCommandRegexes: string[];
+	trustedProjects: string[];
+	hostOnlyTools: string[];
+	allowLlmLocalDirective: boolean;
 }
 
 export interface ModalConfigOverrides {
@@ -56,6 +59,8 @@ export interface LoadedModalConfig {
 	globalConfigLoaded: boolean;
 	projectConfigPath: string;
 	projectConfigLoaded: boolean;
+	projectTrusted: boolean;
+	untrustedProjectKeys: string[];
 	trustWarnings: string[];
 	envOverrides: string[];
 }
@@ -159,10 +164,25 @@ export interface BridgeExecBashParams {
 export interface BridgeExecBashResult {
 	exitCode: number;
 	cancelled?: boolean;
+	timedOut?: boolean;
 	pushedChanges?: number;
 	pulledChanges?: number;
 	warnings?: string[];
 	warning?: string | null;
+}
+
+export type BridgeFsEntryType = "dir" | "file" | "symlink" | "other";
+
+export interface BridgeFsLsResult {
+	exists?: boolean;
+	isDirectory?: boolean;
+	entries?: string[];
+	entryTypes?: Record<string, BridgeFsEntryType>;
+}
+
+export interface BridgeFsStatResult {
+	exists?: boolean;
+	isDirectory?: boolean;
 }
 
 export interface BridgeSyncResult {

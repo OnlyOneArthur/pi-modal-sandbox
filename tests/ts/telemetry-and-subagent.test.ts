@@ -6,12 +6,16 @@ import { describe, it } from "node:test";
 import {
 	MODAL_WORKER_AGENT_NAME,
 	MODAL_WORKER_DEFAULT_TIMEOUT_MS,
+	MODAL_WORKER_SYSTEM_PROMPT,
 	registerModalSubagentIfSafe,
 	RUNTIME_AGENT_REGISTER_EVENT,
 	type RuntimeAgentRegisterRequest,
 } from "../../src/subagent.ts";
 import {
 	computeRatePerSec,
+	formatComputeSpec,
+	formatCostUsd,
+	formatDuration,
 	MODAL_CPU_RATE_PER_SEC,
 	MODAL_GPU_RATES_PER_SEC,
 	MODAL_MEMORY_GIB_RATE_PER_SEC,
@@ -82,7 +86,17 @@ describe("telemetry billing math and widget formatting", () => {
 		assert.ok(Math.abs(snap.estimatedCostUsd - (cost1 + cost2 + cost3)) < 1e-12);
 	});
 
-	it("formats 2-line TUI widget when active and clears widget when off or disabled", () => {
+	it("formats fractional CPUs cleanly, truncates widget lines to maxWidth, and hides when off/disabled", () => {
+		assert.equal(formatDuration(9_500), "9s");
+		assert.equal(formatDuration(125_000), "2m05s");
+		assert.equal(formatDuration(3_720_000), "1h02m");
+		assert.equal(formatComputeSpec({ cpu: 4, memoryMb: 8192, gpu: null }), "4c/8G");
+		assert.equal(formatComputeSpec({ cpu: 0.5, memoryMb: 512, gpu: null }), "0.5c/0.5G");
+		assert.equal(formatComputeSpec({ cpu: 1.3333, memoryMb: 2048, gpu: null }), "1.33c/2G");
+		assert.equal(formatComputeSpec({ cpu: 8, memoryMb: 16384, gpu: "H100" }), "8c/16G/H100");
+		assert.equal(formatCostUsd(0.1234), "~$0.1234");
+		assert.equal(formatCostUsd(0.1234, true), "~$0.1234 (?)");
+
 		let nowMs = 5_000;
 		const telemetry = new ModalTelemetry({
 			now: () => nowMs,
@@ -110,16 +124,93 @@ describe("telemetry billing math and widget formatting", () => {
 		assert.match(lines[0] ?? "", /Modal \[full \| running\]/);
 		assert.match(lines[0] ?? "", /4c\/8G/);
 		assert.match(lines[0] ?? "", /uptime 15s/);
-		assert.match(lines[0] ?? "", /~\$\d+\.\d{4}/);
+		assert.match(lines[0] ?? "", /~\$\d+\.\d{4}$/);
 		assert.match(lines[1] ?? "", /activity: running bash/);
 		assert.match(lines[1] ?? "", /8765->https:\/\/demo-8765\.modal\.host/);
 
+		// Width truncation caps each line cleanly with trailing ellipsis
+		const truncated = telemetry.formatWidgetLines(nowMs, 24);
+		assert.ok(Array.isArray(truncated));
+		assert.equal(truncated.length, 2);
+		for (const line of truncated) {
+			assert.equal(line.length, 24);
+			assert.ok(line.endsWith("…"));
+		}
+
+		// Generous maxWidth leaves lines untouched
+		assert.deepEqual(telemetry.formatWidgetLines(nowMs, 500), lines);
+
 		const footer = telemetry.formatFooterStatus(nowMs);
-		assert.match(footer, /modal:full \[running\] 4c\/8G 1t ~\$\d+\.\d{4}/);
+		assert.match(footer, /modal:full \[running\] 4c\/8G 1t ~\$\d+\.\d{4}$/);
 
 		// widget disabled -> cleared
 		telemetry.update({ widgetEnabled: false }, nowMs);
 		assert.equal(telemetry.formatWidgetLines(nowMs), undefined);
+	});
+
+	it("resets accumulated billing, tunnels, and state via reset()", () => {
+		let nowMs = 10_000;
+		const telemetry = new ModalTelemetry({
+			now: () => nowMs,
+			initialSpec: { cpu: 2, memoryMb: 4096, gpu: null },
+		});
+
+		telemetry.update(
+			{
+				mode: "full",
+				state: "running",
+				cpu: 8,
+				memoryMb: 16384,
+				gpu: "H100",
+				activity: "running bash",
+				ports: [3000],
+				tunnels: { "3000": "https://demo-3000.modal.host" },
+				volumes: { "/data": "train-data" },
+				sandboxId: "sb-123",
+				snapshotImageId: "im-456",
+			},
+			nowMs,
+		);
+		nowMs += 60_000;
+		assert.ok(telemetry.getSnapshot(nowMs).estimatedCostUsd > 0);
+
+		telemetry.reset({ cpu: 4, memoryMb: 8192, gpu: null });
+		const snap = telemetry.getSnapshot(nowMs);
+		assert.equal(snap.mode, "off");
+		assert.equal(snap.state, "cold");
+		assert.deepEqual(snap.spec, { cpu: 4, memoryMb: 8192, gpu: null });
+		assert.equal(snap.activeUptimeMs, 0);
+		assert.equal(snap.estimatedCostUsd, 0);
+		assert.equal(snap.segmentsCount, 0);
+		assert.equal(telemetry.isBillingActive(), false);
+		assert.equal(snap.activity, null);
+		assert.deepEqual(snap.ports, []);
+		assert.deepEqual(snap.tunnels, {});
+		assert.deepEqual(snap.volumes, {});
+		assert.equal(snap.sandboxId, null);
+		assert.equal(snap.snapshotImageId, null);
+	});
+
+	it("marks cost with (?) when GPU rate is unknown", () => {
+		let nowMs = 0;
+		const telemetry = new ModalTelemetry({ now: () => nowMs });
+		telemetry.update(
+			{
+				mode: "bash",
+				state: "running",
+				cpu: 4,
+				memoryMb: 8192,
+				gpu: "UNKNOWN-GPU",
+			},
+			nowMs,
+		);
+		nowMs += 30_000;
+
+		const footer = telemetry.formatFooterStatus(nowMs);
+		assert.match(footer, /~\$\d+\.\d{4} \(\?\)$/);
+		const lines = telemetry.formatWidgetLines(nowMs);
+		assert.ok(lines?.[0]);
+		assert.match(lines[0], /~\$\d+\.\d{4} \(\?\)$/);
 	});
 });
 
@@ -139,6 +230,15 @@ describe("modal-worker runtime subagent registration collision guard", () => {
 			},
 		};
 	}
+
+	it("reflects configurable credential filtering in MODAL_WORKER_SYSTEM_PROMPT", () => {
+		assert.ok(
+			MODAL_WORKER_SYSTEM_PROMPT.includes(
+				"credential files are filtered according to your Modal config",
+			),
+		);
+		assert.ok(!MODAL_WORKER_SYSTEM_PROMPT.includes(".env are intentionally omitted"));
+	});
 
 	it("skips registration when <agentDir>/agents/modal-worker.md exists", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-modal-subagent-"));

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/OnlyOneArthur/pi-modal-sandbox/main/schema/modal.schema.json",
   "title": "pi-modal-sandbox Configuration",
-  "description": "Configuration schema for global ~/.pi/agent/modal-backend.json and project-scoped <project>/.pi/modal.json. Security-sensitive flags (syncDotEnv, allowHomeDirSync) are honored only in the global config and stripped from project configs.",
+  "description": "Configuration schema for global ~/.pi/agent/modal-backend.json and project-scoped <project>/.pi/modal.json. Security-sensitive global-only keys (syncDotEnv, allowHomeDirSync, defaultMode, localCommandPrefixes, localCommandRegexes, trustedProjects, hostOnlyTools, allowLlmLocalDirective) are always stripped from project configs; privileged compute/image/volume/port/workerModel keys in project configs require explicit project trust.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -14,7 +14,7 @@
       "type": "string",
       "enum": ["off", "bash", "full"],
       "default": "off",
-      "description": "Initial execution mode when a Pi session starts: 'off' (100% local), 'bash' (hybrid: bash and ! commands in Modal, file tools local), or 'full' (all built-in tools run in Modal /workspace)."
+      "description": "Global-only (~/.pi/agent/modal-backend.json). Initial execution mode when a Pi session starts: 'off' (100% local), 'bash' (hybrid: bash and ! commands in Modal, file tools local), or 'full' (all built-in tools run in Modal /workspace). Stripped with a warning if present in project .pi/modal.json."
     },
     "cpu": {
       "type": "number",
@@ -77,6 +77,28 @@
       "default": false,
       "description": "Global-only (~/.pi/agent/modal-backend.json). Override the guard blocking $HOME as a workspace sync root. Stripped with a warning if present in project .pi/modal.json."
     },
+    "trustedProjects": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Global-only (~/.pi/agent/modal-backend.json). Project directory paths whose .pi/modal.json privileged settings (compute, image, ports, volumes, workerModel) are trusted. Stripped with a warning if present in project .pi/modal.json."
+    },
+    "hostOnlyTools": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Global-only (~/.pi/agent/modal-backend.json). Host-filesystem-only tool names hidden while Modal 'full' mode is active. Stripped with a warning if present in project .pi/modal.json."
+    },
+    "allowLlmLocalDirective": {
+      "type": "boolean",
+      "default": false,
+      "description": "Global-only (~/.pi/agent/modal-backend.json). Allow LLM bash tool calls to use @local/#local directives to escape to the local host. Defaults to false. Stripped with a warning if present in project .pi/modal.json."
+    },
     "widget": {
       "type": "boolean",
       "default": true,
@@ -109,7 +131,9 @@
       "description": "Persistent Modal Volumes mounted into the sandbox. Mount paths must be absolute and cannot target '/', '/workspace', or '/tmp/pi-*'.",
       "additionalProperties": {
         "type": "string",
-        "minLength": 1
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
       }
     },
     "image": {
@@ -193,7 +217,7 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "Command prefixes routed to the local host in 'bash' and 'full' modes unless overridden with @modal."
+      "description": "Global-only (~/.pi/agent/modal-backend.json). Command prefixes routed to the local host in 'bash' and 'full' modes unless overridden with @modal. Stripped with a warning if present in project .pi/modal.json."
     },
     "localCommandRegexes": {
       "type": "array",
@@ -202,7 +226,7 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "Case-insensitive regular expressions matching commands that should run on the local host."
+      "description": "Global-only (~/.pi/agent/modal-backend.json). Case-insensitive regular expressions matching commands that should run on the local host. Stripped with a warning if present in project .pi/modal.json."
     }
   }
 }

@@ -16,7 +16,7 @@ export const MODAL_WORKER_SYSTEM_PROMPT = [
 	"You are a focused implementation worker executing inside an isolated Modal cloud Linux sandbox.",
 	"",
 	"Operating rules:",
-	"- Your current working directory is /workspace, which is a clean snapshot of the caller's repository (secrets like .env are intentionally omitted).",
+	"- Your current working directory is /workspace, which is a clean snapshot of the caller's repository (credential files are filtered according to your Modal config).",
 	"- Read, edit, write, build, and test freely inside /workspace.",
 	"- All modified, created, and deleted files under /workspace will be automatically synced back to the caller's local machine when you exit — leave the workspace clean (no stray temporary artifacts).",
 	"- Never attempt to access local host services (localhost on the user's machine is unreachable from Modal).",
