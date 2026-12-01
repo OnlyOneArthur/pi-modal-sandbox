@@ -42,6 +42,7 @@ export interface BridgeFsOpOptions {
 const DEFAULT_RPC_TIMEOUT_MS = 300_000;
 const DEFAULT_FS_OP_TIMEOUT_MS = 120_000;
 const STOP_RPC_TIMEOUT_MS = 4_000;
+const STOP_PULL_RPC_TIMEOUT_MS = 30_000;
 const SIGTERM_GRACE_MS = 2_000;
 
 const VALID_STATES = new Set<SandboxState>([
@@ -399,7 +400,7 @@ export class ModalBridgeClient {
 			return this.status();
 		}
 
-		if (this.configureInFlight) {
+		while (this.configureInFlight) {
 			if (this.configureInFlightSignature === signature) {
 				return this.configureInFlight;
 			}
@@ -539,14 +540,15 @@ export class ModalBridgeClient {
 		if (!proc) return;
 
 		if (this.isRunning()) {
+			const stopTimeoutMs = pull ? STOP_PULL_RPC_TIMEOUT_MS : STOP_RPC_TIMEOUT_MS;
 			let stopTimer: ReturnType<typeof setTimeout> | undefined;
 			try {
-				const stopCall = this.call("stop", { pull }, { timeoutMs: STOP_RPC_TIMEOUT_MS });
+				const stopCall = this.call("stop", { pull }, { timeoutMs: stopTimeoutMs });
 				stopCall.catch(() => {});
 				await Promise.race([
 					stopCall,
 					new Promise<void>((resolve) => {
-						stopTimer = setTimeout(resolve, STOP_RPC_TIMEOUT_MS);
+						stopTimer = setTimeout(resolve, stopTimeoutMs);
 						stopTimer.unref();
 					}),
 				]);

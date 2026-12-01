@@ -8,8 +8,9 @@ export interface BashRoutingOptions {
 const MAX_REGEX_PATTERN_LENGTH = 256;
 const MAX_REGEX_CACHE_SIZE = 128;
 
-// Shell chaining, pipeline, command-substitution, process-substitution, and newline operators.
-const SHELL_COMPOUND_OPERATOR_RE = /(?:;|&&|\|\||\||`|\$\(|<\(|>\(|\r|\n)/;
+// Shell chaining, backgrounding, pipeline, command-substitution, process-substitution, and newline operators.
+// Matches both `&&` and standalone `&` while permitting FD redirections like `2>&1`, `<&0`, `&>`.
+const SHELL_COMPOUND_OPERATOR_RE = /(?:;|(?<![<>])&(?!>)|\|\||\||`|\$\(|<\(|>\(|\r|\n)/;
 
 const compiledRegexCache = new Map<string, RegExp | null>();
 
